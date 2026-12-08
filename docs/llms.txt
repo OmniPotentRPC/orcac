@@ -1,0 +1,7 @@
+# orcac
+
+> Stable C ABI shim for running ORCA as an rgpot quantum-chemistry engine via flat Cap'n Proto messages (`ORCAParams`, `PotentialConfig`, `PotentialSpec`).
+
+- Source: https://github.com/OmniPotentRPC/orcac
+- Docs (Org-mode): `docs/orgmode/index.org`, `docs/orgmode/rgpot-integration.org`
+- Units: Angstrom input; Hartree energy; Hartree/Bohr gradients and forces

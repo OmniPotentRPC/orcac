@@ -13,7 +13,7 @@ directory, and reads the `.engrad` file ORCA writes back. ORCA 6.1 is the
 target. ORCA 5.0.4 reads the same input and writes the same `.engrad`
 layout, so it works too.
 
-See [docs/rgpot-integration.md](docs/rgpot-integration.md) for the
+See [docs/orgmode/rgpot-integration.org](docs/orgmode/rgpot-integration.org) for the
 parameter messages, units, executable lookup and `ORCAC_LIBRARY` /
 `RGPOT_ORCAC_ENGINE` discovery.
 

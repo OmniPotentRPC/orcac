@@ -1,0 +1,35 @@
+#+TITLE: orcac
+
+ORCA engine shim for rgpot. Same shape as
+[[https://github.com/OmniPotentRPC/nwchemc][nwchemc]],
+[[https://github.com/OmniPotentRPC/cpmdc][cpmdc]], and
+[[https://github.com/OmniPotentRPC/mopacc][mopacc]]: rgpot dlopens
+=liborcac.so=, and this library provides the stable C ABI.
+
+Each evaluation writes an ORCA input with =EnGrad=, runs =orca= as a child
+process in its own process group and working directory, and reads the
+=.engrad= file ORCA writes back. ORCA 6.1 is the primary target; ORCA 5.0.4
+uses the same input and =.engrad= layout.
+
+* Build and install
+
+#+begin_src sh
+meson setup build --prefix "$PWD/prefix"
+meson compile -C build
+meson test -C build
+meson install -C build
+export PKG_CONFIG_PATH="$PWD/prefix/lib/pkgconfig:$PWD/prefix/lib64/pkgconfig"
+pkg-config --cflags --libs orcac
+#+end_src
+
+* Documentation
+
+- [[file:rgpot-integration.org][rgpot integration guide]] — Cap'n Proto parameter contract, units, orbital reuse, executable lookup, and dlopen ABI surface
+
+#+begin_export rst
+.. toctree::
+   :maxdepth: 2
+   :hidden:
+
+   rgpot-integration
+#+end_export
