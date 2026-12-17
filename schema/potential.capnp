@@ -13,7 +13,7 @@
 using Common = import "common.capnp";
 
 # Additive protocol revision implemented by this schema.
-const protocolMinor :UInt16 = 2;
+const protocolMinor :UInt16 = 7;
 
 # @struct ForceInput
 # @brief Input configuration for a potential energy evaluation.
@@ -78,6 +78,10 @@ struct PotentialResult {
   perAtomEnergies @30 :List(Float64);
   perAtomUncertainties @31 :List(Float64);
   forceEvalCount @32 :UInt64 = 1;
+  # --- Protocol minor 5: stochastic energies (append-only) ---
+  energyUncertainty @33 :Float64 = 0; # One standard error of energy, in the unit of energy; 0 for a deterministic backend.
+  energySamples @34 :UInt64 = 0; # Effective independent samples behind energyUncertainty; 0 when the energy is not sampled.
+  forcesValid @35 :Bool = true; # False when the backend returns no forces; forces is then empty.
 }
 
 # @struct Capabilities
@@ -109,6 +113,19 @@ struct Capabilities {
   bridgeFeatures @17 :UInt64; # eindir bridge feature bitset.
   buildVersion   @18 :Text; # Version of the build that produced this message; empty when unknown.
   buildRevision  @19 :Text; # Source revision of that build (e.g. a git commit); empty when unknown.
+  energyStochastic @20 :Bool = false; # Protocol minor 5: energy is a statistical estimate and every result carries energyUncertainty.
+  periodic @21 :PeriodicSupport = unknown; # Protocol minor 6: whether the potential applies periodic boundaries. Neither a server that predates the field nor one that answers unknown writes it.
+
+  # Whether the potential applies periodic boundaries.
+  # A server that predates the field does not write it, and one that
+  # answers unknown leaves it at the default, so a reader of either
+  # reply gets unknown. A missing field therefore does not identify a
+  # server that predates it.
+  enum PeriodicSupport {
+    unknown @0; # The server did not say whether the potential applies periodic boundaries.
+    unsupported @1; # The potential does not apply periodic boundaries.
+    supported @2; # The potential applies periodic boundaries.
+  }
 
   enum Operation {
     energy         @0;
@@ -122,6 +139,7 @@ struct Capabilities {
     optimize       @8;
     frequencies    @9;
     hessianVector  @10;
+    neighbors      @11;
   }
 }
 
@@ -1235,19 +1253,58 @@ struct NWChemInputStanza {
 }
 
 struct NWChemParams {
-  basis        @0 :Text = "sto-3g";  # Gaussian basis (sto-3g, 6-31g*, ...).
-  theory       @1 :Text = "scf";     # scf | dft | blyp | b3lyp | ...
-  scfType      @2 :Text = "rhf";     # HF: rhf/uhf; DFT: xc (blyp, b3lyp, ...).
-  charge       @3 :Int32 = 0;
-  multiplicity @4 :Int32 = 1;        # 2S+1.
-  enginePath   @5 :Text = "";        # Reserved dynamic engine path; linked embed builds reject non-empty values.
-  nwchemRoot   @6 :Text = "";        # NWCHEM_TOP for embed; empty => env.
+  basis        @0 :Text = "sto-3g" $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "basis"),
+      (format = "ini", section = "RgpotPot", key = "nwchem_basis")
+    ]
+  );  # Gaussian basis (sto-3g, 6-31g*, ...).
+  theory       @1 :Text = "scf" $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "theory"),
+      (format = "ini", section = "RgpotPot", key = "nwchem_theory")
+    ]
+  );     # scf | dft | blyp | b3lyp | ...
+  scfType      @2 :Text = "rhf" $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "scf_type"),
+      (format = "ini", section = "RgpotPot", key = "nwchem_scf_type")
+    ]
+  );     # HF: rhf/uhf; DFT: xc (blyp, b3lyp, ...).
+  charge       @3 :Int32 = 0 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "charge"),
+      (format = "ini", section = "RgpotPot", key = "nwchem_charge")
+    ]
+  );
+  multiplicity @4 :Int32 = 1 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "multiplicity"),
+      (format = "ini", section = "RgpotPot", key = "nwchem_multiplicity")
+    ]
+  );        # 2S+1.
+  enginePath   @5 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "engine_path")]
+  );        # Reserved dynamic engine path; linked embed builds reject non-empty values.
+  nwchemRoot   @6 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "engine_root")]
+  );        # NWCHEM_TOP for embed; empty => env.
   task         @7 :Text = "gradient"; # energy | gradient | property; frontend usually calls gradient.
-  title        @8 :Text = "";         # Optional NWChem title/start prefix.
-  memoryMb     @9 :UInt32 = 0;        # 0 => NWChem defaults / environment.
-  scratchDir   @10 :Text = "";        # Optional NWChem scratch directory.
-  permanentDir @11 :Text = "";        # Optional NWChem permanent directory.
-  inputBlocks  @12 :List(Text);       # Raw NWChem directive blocks applied before task.
+  title        @8 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "title")]
+  );         # Optional NWChem title/start prefix.
+  memoryMb     @9 :UInt32 = 0 $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "memory_mb")]
+  );        # 0 => NWChem defaults / environment.
+  scratchDir   @10 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "scratch_dir")]
+  );        # Optional NWChem scratch directory.
+  permanentDir @11 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "permanent_dir")]
+  );        # Optional NWChem permanent directory.
+  inputBlocks  @12 :List(Text) $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "input_block")]
+  );       # Raw NWChem directive blocks applied before task.
   inputStanzas @13 :List(NWChemInputStanza); # Structured NWChem input stanzas.
   # Long-tail / method-specific NWChem options not yet typed above: use
   # NWChemInputStanza.raw, inputBlocks, NWChemSetDirective, or NWChemModuleStanza.custom.
@@ -1909,18 +1966,65 @@ struct CPMDInputSection {
 # Not a standalone config language — only used when the active potential is CPMD.
 # Same fields in/out via Cap'n Proto. Geometry for each evaluation is ForceInput.
 struct CPMDParams {
-  functional   @0 :Text = "BLYP";     # Default DFT functional (also in dft section).
-  cutOffRy     @1 :Float64 = 70.0;    # Plane-wave cutoff in Rydberg.
-  charge       @2 :Int32 = 0;
-  multiplicity @3 :Int32 = 1;         # 2S+1; >1 enables LSD when rendering defaults.
+  functional   @0 :Text = "BLYP" $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "functional"),
+      (format = "ini", section = "RgpotPot", key = "cpmd_functional"),
+      (format = "ini", section = "cpmd", key = "functional")
+    ]
+  );     # Default DFT functional (also in dft section).
+  cutOffRy     @1 :Float64 = 70.0 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "cutoff_ry"),
+      (format = "ini", section = "RgpotPot", key = "cutOffRy"),
+      (format = "ini", section = "RgpotPot", key = "cpmd_cut_off_ry"),
+      (format = "ini", section = "cpmd", key = "cutoff_ry"),
+      (format = "ini", section = "cpmd", key = "cutOffRy")
+    ]
+  );    # Plane-wave cutoff in Rydberg.
+  charge       @2 :Int32 = 0 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "charge"),
+      (format = "ini", section = "cpmd", key = "charge")
+    ]
+  );
+  multiplicity @3 :Int32 = 1 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "multiplicity"),
+      (format = "ini", section = "cpmd", key = "multiplicity")
+    ]
+  );         # 2S+1; >1 enables LSD when rendering defaults.
   task         @4 :Text = "gradient"; # energy | gradient | md | optimize (frontend hint).
-  title        @5 :Text = "";         # Optional comment header in rendered deck.
-  memoryMb     @6 :UInt32 = 0;        # Frontend memory hint; 0 => environment defaults.
-  scratchDir   @7 :Text = "";         # Fallback &CPMD FILEPATH directory.
-  permanentDir @8 :Text = "";         # Preferred &CPMD FILEPATH restart directory.
-  cpmdRoot     @9 :Text = "";         # OpenCPMD source/build tree; empty => env CPMD_ROOT.
-  enginePath   @10 :Text = "";        # Frontend engine selection hint.
-  inputBlocks  @11 :List(Text);       # Raw &SECTION blocks applied before generated ones.
+  title        @5 :Text = "" $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "title"),
+      (format = "ini", section = "cpmd", key = "title")
+    ]
+  );         # Optional comment header in rendered deck.
+  memoryMb     @6 :UInt32 = 0 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "memory_mb"),
+      (format = "ini", section = "cpmd", key = "memory_mb")
+    ]
+  );        # Frontend memory hint; 0 => environment defaults.
+  scratchDir   @7 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "scratch_dir")]
+  );         # Fallback &CPMD FILEPATH directory.
+  permanentDir @8 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "permanent_dir")]
+  );         # Preferred &CPMD FILEPATH restart directory.
+  cpmdRoot     @9 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "engine_root")]
+  );         # OpenCPMD source/build tree; empty => env CPMD_ROOT.
+  enginePath   @10 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "engine_path")]
+  );        # Frontend engine selection hint.
+  inputBlocks  @11 :List(Text) $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "input_block"),
+      (format = "ini", section = "cpmd", key = "input_block")
+    ]
+  );       # Raw &SECTION blocks applied before generated ones.
   inputSections @12 :List(CPMDInputSection); # Structured CPMD input sections.
   hasCharge @13 :Bool = false;        # @brief Mark CPMDParams.charge as explicit, including zero.
   # Long-tail options: use CPMDInputSection.raw, inputBlocks, or set.
@@ -2000,11 +2104,44 @@ struct CommonMethodSpec {
 # MetatomicConfig so the model selection travels on the shared wire instead of
 # rgpot-side ad-hoc config. lengthUnit/energyUnit stay on ForceInput.
 struct MetatomicParams {
-  modelPath            @0 :Text;            # Exported metatomic-torch model (.pt).
-  device               @1 :Text = "cpu";    # torch device string, e.g. "cuda:0".
-  extensionsDirectory  @2 :Text = "";       # TorchScript extensions dir.
-  checkConsistency     @3 :Bool = false;    # metatomic consistency checks.
-  uncertaintyThreshold @4 :Float64 = -1.0;  # <0 disables uncertainty gating (driver-side knob).
+  modelPath            @0 :Text $Common.meta(
+    aliases = [
+      (format = "toml", section = "oracle.metatomic", key = "model"),
+      (format = "ini", section = "RgpotPot", key = "model_path"),
+      (format = "ini", section = "Metatomic", key = "model_path")
+    ],
+    cliFlags = ["--model"]
+  );            # Exported metatomic-torch model (.pt).
+  device               @1 :Text = "cpu" $Common.meta(
+    aliases = [
+      (format = "toml", section = "oracle.metatomic", key = "device"),
+      (format = "ini", section = "RgpotPot", key = "device"),
+      (format = "ini", section = "Metatomic", key = "device")
+    ],
+    cliFlags = ["--device"]
+  );    # torch device string, e.g. "cuda:0".
+  extensionsDirectory  @2 :Text = "" $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "extensions_directory"),
+      (format = "ini", section = "Metatomic", key = "extensions_directory")
+    ]
+  );       # TorchScript extensions dir.
+  checkConsistency     @3 :Bool = false $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "check_consistency"),
+      (format = "ini", section = "Metatomic", key = "check_consistency")
+    ]
+  );    # metatomic consistency checks.
+  uncertaintyThreshold @4 :Float64 = -1.0 $Common.meta(
+    aliases = [
+      (format = "toml", section = "oracle.metatomic", key = "uncertainty_threshold"),
+      (format = "ini", section = "RgpotPot", key = "uncertainty_threshold"),
+      (format = "ini", section = "Metatomic", key = "uncertainty_threshold")
+    ],
+    cliFlags = ["--metatomic-uncertainty"],
+    defaultKind = profileDependent,
+    resolverFunction = "resolve_metatomic_uncertainty_from_profile"
+  );  # <0 disables uncertainty gating (driver-side knob).
   dtypeOverride        @5 :Text = "";       # e.g. "float32"; empty => model dtype.
   outputs              @6 :List(Output);    # Requested model outputs; empty => ["energy"].
 
@@ -2024,14 +2161,36 @@ struct MetatomicParams {
   interopThreads @8 :Int32 = 1;  # torch inter-op worker threads (settable once per process).
 
   # Mirrors rgpot's MetatomicConfig. 0 / false keep the model's own behaviour.
-  nSymmetryRotations @9  :Int64 = 0;  # Rotations averaged per evaluation; 0 disables.
+  nSymmetryRotations @9  :Int64 = 0 $Common.meta(
+    aliases = [
+      (format = "toml", section = "oracle.metatomic", key = "rotations"),
+      (format = "ini", section = "Metatomic", key = "n_symmetry_rotations")
+    ],
+    cliFlags = ["--metatomic-rotations"]
+  );  # Rotations averaged per evaluation; 0 disables.
   randomRotation     @10 :Bool = false; # Draw the averaging rotations at random.
-  so3ProbeScatter    @11 :Bool = false; # Probe the SO(3) scatter path.
-  torchDeterminism   @12 :TorchDeterminism = fast;
+  so3ProbeScatter    @11 :Bool = false $Common.meta(
+    aliases = [(format = "toml", section = "oracle.metatomic", key = "so3_probe")],
+    cliFlags = ["--metatomic-so3-probe"]
+  ); # Probe the SO(3) scatter path.
+  torchDeterminism   @12 :TorchDeterminism = fast $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "torch_determinism_strict", transform = "bool_to_torch_determinism")
+    ]
+  );
 
-  lengthUnit @13 :Text = "angstrom";
-  enginePath @14 :Text;
-  taskName @15 :Text;
+  lengthUnit @13 :Text = "angstrom" $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "length_unit"),
+      (format = "ini", section = "Metatomic", key = "length_unit")
+    ]
+  );
+  enginePath @14 :Text $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "engine_path")]
+  );
+  taskName @15 :Text $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "task_name")]
+  );
   charge @16 :Int32 = 0;
   spin @17 :Int32 = 1;
   attachSystemExtras @18 :Bool = false;
@@ -2048,9 +2207,15 @@ struct MetatomicParams {
 # .pt2 export carrying its runtime contract (molecular_box / cutoff / z_set)
 # as embedded AOTI metadata, which stays authoritative for values it holds.
 struct UmaParams {
-  modelPath    @0 :Text;          # AOTInductor .pt2 package path.
-  taskName     @1 :Text = "omol"; # UMA task head.
-  device       @2 :Text = "cpu";  # torch device string.
+  modelPath    @0 :Text $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "model_path")]
+  );          # AOTInductor .pt2 package path.
+  taskName     @1 :Text = "omol" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "task_name")]
+  ); # UMA task head.
+  device       @2 :Text = "cpu" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "device")]
+  );  # torch device string.
   charge       @3 :Int32 = 0;     # Total charge.
   spin         @4 :Int32 = 1;     # Spin multiplicity.
   cutoff       @5 :Float64 = 0.0; # Angstrom; <=0 keeps UmaConfig/sidecar value.
@@ -2149,8 +2314,12 @@ struct LammpsParams {
   suffix     @9 :Text = "";       # Accelerator suffix (omp/gpu/kk) when compiled in.
   mdConfig   @10 :LammpcMdConfig;
   boundaryConstraint @11 :LammpcBoundaryConfig;
-  openmpThreads @12 :UInt32 = 1;
-  enableLogging @13 :Bool = false;
+  openmpThreads @12 :UInt32 = 1 $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "lammps_threads")]
+  );
+  enableLogging @13 :Bool = false $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "lammps_logging")]
+  );
 }
 
 # @struct NWChemDplotStanza
@@ -2575,16 +2744,24 @@ struct NWChemCdftSpec {
 struct LennardJonesParams {
   u0 @0 :Float64 = 1.0;
   psi @1 :Float64 = 1.0;
-  cutoff @2 :Float64 = 15.0;
-  switchWidth @3 :Float64 = 0.0;
+  cutoff @2 :Float64 = 15.0 $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "pair_cutoff")]
+  );
+  switchWidth @3 :Float64 = 0.0 $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "pair_switch_width")]
+  );
 }
 
 struct MorseParams {
   de @0 :Float64 = 0.7102;
   a @1 :Float64 = 1.6047;
   re @2 :Float64 = 2.897;
-  cutoff @3 :Float64 = 9.5;
-  switchWidth @4 :Float64 = 0.0;
+  cutoff @3 :Float64 = 9.5 $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "pair_cutoff")]
+  );
+  switchWidth @4 :Float64 = 0.0 $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "pair_switch_width")]
+  );
 }
 
 struct ZBLParams {
@@ -2593,12 +2770,51 @@ struct ZBLParams {
 }
 
 struct XTBParams {
-  method @0 :Text = "gfn2"; # gfn0, gfn1, gfn2 or gfnff.
-  accuracy @1 :Float64 = 1.0;
-  electronicTemperature @2 :Float64 = 300.0; # Kelvin.
-  maxIterations @3 :Int32 = 250;
-  charge @4 :Float64 = 0.0;
-  uhf @5 :Int32 = 0;
+  method @0 :Text = "gfn2" $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "xtb_paramset"),
+      (format = "ini", section = "XTBPot", key = "paramset")
+    ]
+  ); # gfn0, gfn1, gfn2 or gfnff.
+  accuracy @1 :Float64 = 1.0 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "xtb_accuracy"),
+      (format = "ini", section = "XTBPot", key = "accuracy")
+    ]
+  );
+  electronicTemperature @2 :Float64 = 300.0 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "xtb_electronic_temperature"),
+      (format = "ini", section = "XTBPot", key = "electronic_temperature")
+    ]
+  ); # Kelvin.
+  maxIterations @3 :Int32 = 250 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "xtb_max_iterations"),
+      (format = "ini", section = "XTBPot", key = "max_iterations")
+    ]
+  );
+  charge @4 :Float64 = 0.0 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "xtb_charge"),
+      (format = "ini", section = "XTBPot", key = "charge")
+    ]
+  );
+  uhf @5 :Int32 = 0 $Common.meta(
+    aliases = [
+      (format = "ini", section = "RgpotPot", key = "xtb_uhf"),
+      (format = "ini", section = "XTBPot", key = "uhf")
+    ]
+  );
+}
+
+struct EamTableParams {
+  tablePath @0 :Text = "" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "table_path")]
+  );
+  tableFormat @1 :Text = "setfl" $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "table_format")]
+  );
 }
 
 struct TBLiteParams {
@@ -2699,6 +2915,60 @@ struct ORCAParams {
   timeoutS     @11 :Float64 = 3600.0; # Seconds for one orca run; 0 waits without a limit.
 }
 
+# @struct QmcpackParams
+# @brief QMCPACK backend arm (the qmcpackc engine shim, energy only).
+#
+# The engine builds the system of one geometry from the file
+# systemTemplatePath names and then runs sampling sections written from the
+# file sectionTemplatePath names, reading the scalar.dat each section
+# writes. The reply carries PotentialResult.energy, energyUncertainty and
+# energySamples with forcesValid = false: no forces are returned.
+#
+# A request for the geometry a session already holds does not start over:
+# it runs further sections and pools their blocks with the earlier ones, so
+# the reply is cumulative. With targetEnergyUncertainty set, one request
+# runs sections until the pooled standard error is at or below it or the
+# pooled blocks reach maxBlocks; with it unset each request adds one section.
+#
+# command is the argument vector of the process arm, not a shell line. In
+# each argument @RGPOT_INPUT@ is replaced by the deck file name and
+# @RGPOT_WORKDIR@ by the run directory, which is also the working directory
+# of the process. An empty command selects the arm that runs QMCPACK inside
+# the engine, in a build that has it.
+#
+# The system template holds project, particle sets, wavefunction and
+# Hamiltonian and no qmc section. It must contain @RGPOT_POSITIONS@ (one row
+# of three coordinates per atom, in bohr, in the order of ForceInput.pos).
+# Optional tokens: @RGPOT_IONIDS@ (element symbols in that order),
+# @RGPOT_NATOMS@, @RGPOT_LATTICE@ (three rows, bohr), @RGPOT_ORBITAL_KEY@
+# and @RGPOT_ORBITAL_FILE@.
+#
+# The section template holds one qmc element. Optional tokens:
+# @RGPOT_METHOD@, @RGPOT_WALKERS@, @RGPOT_TIMESTEP@, @RGPOT_BLOCKS@,
+# @RGPOT_STEPS@, @RGPOT_TARGET_UNCERTAINTY@ and @RGPOT_SECTION@ (the index
+# of the section for this geometry, from 0).
+#
+# The orbitals of a geometry are the caller's: ForceInput.orbitalKey selects
+# a prepared orbital file through orbitalFileTemplate, in which
+# @RGPOT_ORBITAL_KEY@ is replaced by the key. The engine never generates
+# orbitals.
+struct QmcpackParams {
+  command          @0 :List(Text);     # Argument vector with @RGPOT_INPUT@ and @RGPOT_WORKDIR@; empty runs QMCPACK inside the engine.
+  systemTemplatePath @1 :Text;         # File holding the system part of the deck. Required.
+  method           @2 :Text = "dmc";   # vmc or dmc; fills @RGPOT_METHOD@.
+  walkers          @3 :UInt32 = 0;     # Fills @RGPOT_WALKERS@; 0 leaves the count to the section template.
+  timeStep         @4 :Float64 = 0;    # Fills @RGPOT_TIMESTEP@, in QMCPACK's unit (1/hartree); 0 leaves it to the section template.
+  targetEnergyUncertainty @5 :Float64 = 0; # Pooled standard error to reach, in energyUnit; fills @RGPOT_TARGET_UNCERTAINTY@. 0 sets no target.
+  maxBlocks        @6 :UInt32 = 0;     # Most pooled blocks one geometry may accumulate; required with a target. 0 sets no limit.
+  equilibrationBlocks @7 :UInt32 = 0;  # Leading blocks discarded from a section that starts new walkers; 0 chooses the count from the series.
+  energyUnit       @8 :Text = "hartree"; # Unit of LocalEnergy in the scalar.dat; QMCPACK reports hartree.
+  workDir          @9 :Text = "";      # Parent of the run directory; empty uses the temporary directory.
+  orbitalFileTemplate @10 :Text = "";  # Path with @RGPOT_ORBITAL_KEY@; fills @RGPOT_ORBITAL_FILE@ from ForceInput.orbitalKey.
+  sectionTemplatePath @11 :Text;       # File holding one qmc element, the sampling section. Required.
+  blocksPerSection @12 :UInt32 = 0;    # Fills @RGPOT_BLOCKS@; 0 leaves the count to the section template.
+  stepsPerBlock    @13 :UInt32 = 0;    # Fills @RGPOT_STEPS@; 0 leaves the count to the section template.
+}
+
 struct MOPACParams {
   charge @0 :Int32 = 0;
   spin @1 :Int32 = 0; # Spin excitations, not multiplicity.
@@ -2781,14 +3051,23 @@ struct PotentialConfig {
     external  @29 :ExternalPotParams;
     plugin    @30 :PluginPotentialParams;
     orca      @31 :ORCAParams;      # orcac engine shim (ORCA through a child process)
+    qmcpack   @32 :QmcpackParams;   # qmcpackc engine shim (QMCPACK through a child process, energy with an error bar)
+    eamTable  @33 :EamTableParams;  # Tabulated EAM (setfl / funcfl / finnis-sinclair)
   }
   # Normalized overlay applied BEFORE the native arm; native settings win.
   common @3 :CommonMethodSpec;
   commonPatch @22 :CommonMethodPatch;
   neighborList @23 :Common.NeighborListConfig;
   rpcEndpoint @24 :RpcEndpointConfig;
-  logPotentialCalls @25 :Bool = false;
-  emtRasmussenParameters @26 :Bool = true;
+  logPotentialCalls @25 :Bool = false $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "log_potential")]
+  );
+  emtRasmussenParameters @26 :Bool = true $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "emt_rasmussen")]
+  );
+  ranksPerImage @34 :UInt32 = 0 $Common.meta(
+    aliases = [(format = "ini", section = "RgpotPot", key = "ranks_per_image")]
+  );
 }
 # @interface Potential
 # @brief The RPC interface for remote calculations.
@@ -2855,6 +3134,58 @@ interface Potential {
   calculateHvp @14 (fip :ForceInput, direction :List(Float64)) -> (product :List(Float64));
 }
 
+# Values of NeighborRequest.format, which stays a UInt8 on the wire.
+# They are the values of rgpot_nlist_request.shape.
+# pairs: one row per pair. cluster4: four consecutive central atoms and
+# one partner per row, with NeighborList.mask naming the lanes; a cluster
+# list is a full shell.
+const neighborFormatPairs :UInt8 = 0;
+const neighborFormatCluster4 :UInt8 = 1;
+
+# Values of NeighborRequest.cut, which stays a UInt8 on the wire.
+# They are the values of rgpot_nlist_request.cut.
+# strict: distance < cutoff, and skin is 0.
+# loose: distance < cutoff + skin, or distance <= cutoff when skin is 0.
+const neighborCutStrict :UInt8 = 0;
+const neighborCutLoose :UInt8 = 1;
+
+# NeighborRequest.mode is reserved. 0 is not a neighbour mode and is
+# refused. No server gives the other values a meaning: a request is
+# served the same way for every nonzero value. New requests send the
+# default, 1.
+const neighborModeInvalid :UInt8 = 0;
+const neighborModeDefault :UInt8 = 1;
+
+# Which side of each pair a list holds.
+# half: one row per pair, (i, j, S) or (j, i, -S). full: both.
+enum NeighborShell {
+  half @0;
+  full @1;
+}
+
+# @struct NeighborRequest
+# @brief The neighbour list a consumer declares.
+# @field cutoff Pair cutoff, in the length unit of the positions.
+# @field skin Buffer added to the cutoff under a loose cut.
+# @field format One of the neighborFormat constants.
+# @field cut One of the neighborCut constants.
+# @field periodic Empty for a fully periodic cell, or one flag per lattice axis.
+# @field shifts Whether a stored reply carries the integer cell shifts.
+# @field vectors Whether a stored reply carries the pair vectors.
+# @field distances Whether a stored reply carries the pair distances.
+# @field mode Reserved; see the neighborMode constants.
+# @field cursor First row of the chunk a stored reply returns.
+# @field limit Most rows in that chunk; 0 leaves the choice to the server.
+# @field systems The systems, which do not interact with each other.
+# @field shell Half or full list. A cluster format is a full shell.
+# @field binEdge Edge of the search bins; 0 or less leaves it to the builder.
+# @field origin Empty for a cell at the origin, or the three coordinates of
+#   the corner the lattice vectors start from.
+# @field excludeSelfImages Drop the rows that pair an atom with a periodic
+#   image of itself. A pair of an atom with itself at shift zero is never
+#   returned.
+# A per-atom mask is not part of the declaration. It travels with the
+# positions, as a typed buffer.
 struct NeighborRequest {
   cutoff @0 :Float64;
   skin @1 :Float64 = 0;
@@ -2868,8 +3199,15 @@ struct NeighborRequest {
   cursor @9 :UInt64 = 0;
   limit @10 :UInt32 = 0;
   systems @11 :List(NeighborSystem);
+  shell @12 :NeighborShell = half;
+  binEdge @13 :Float64 = 0;
+  origin @14 :List(Float64);
+  excludeSelfImages @15 :Bool = false;
 }
 
+# @struct NeighborSystem
+# @field count Number of atoms of this system in the concatenated positions.
+# @field box Nine lattice entries, vectors as rows: ax ay az bx by bz cx cy cz.
 struct NeighborSystem {
   count @0 :UInt32;
   box @1 :List(Float64);
@@ -2901,6 +3239,13 @@ enum LammpcPlaneCoordinates {
   cartesian @1;
 }
 
+struct OptLammpcPlaneCoordinates {
+  union {
+    unset @0 :Void;
+    value @1 :LammpcPlaneCoordinates;
+  }
+}
+
 # Mirrors LammpcMdConfig in lammpc/include/lammpc.h:53-59.
 struct LammpcMdConfig {
   timeStepPs @0 :Float64 = 0.001;
@@ -2908,6 +3253,14 @@ struct LammpcMdConfig {
   frictionPerPs @2 :Float64 = 1.0;
   seed @3 :UInt64 = 0;
   coordinates @4 :LammpcPlaneCoordinates = massWeighted;
+}
+
+struct LammpcMdPatch {
+  timeStepPs @0 :Common.OptFloat64;
+  thermalEnergyEv @1 :Common.OptFloat64;
+  frictionPerPs @2 :Common.OptFloat64;
+  seed @3 :Common.OptUInt64;
+  coordinates @4 :OptLammpcPlaneCoordinates;
 }
 
 # Mirrors lammpc_boundary.h hyperplane / hard-boundary controls.
@@ -2924,19 +3277,45 @@ struct PotlibParams {
 }
 
 struct ExternalPotParams {
-  executablePath @0 :Text = "ext_pot";
-  potentialsDirectory @1 :Text = ".";
-  mpiPollPeriodSeconds @2 :Float64 = 0.0;
+  executablePath @0 :Text = "ext_pot" $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "ext_pot_path")]
+  );
+  potentialsDirectory @1 :Text = "." $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "potentials_path")]
+  );
+  mpiPollPeriodSeconds @2 :Float64 = 0.0 $Common.meta(
+    aliases = [(format = "ini", section = "Potential", key = "mpi_poll_period")]
+  );
   mpiRank @3 :Int32 = 0;
 }
 
 # Explicit union arm for third-party / runtime-loaded plugin potentials.
 struct PluginPotentialParams {
-  pluginName @0 :Text;
+  pluginName @0 :Text $Common.meta(
+    aliases = [
+      (format = "toml", section = "oracle.plugin", key = "plugin_name"),
+      (format = "ini", section = "PluginPotential", key = "plugin_name")
+    ]
+  );
   pluginVersion @1 :Text = "";
-  libraryPath @2 :Text = "";
+  libraryPath @2 :Text = "" $Common.meta(
+    aliases = [
+      (format = "toml", section = "oracle.plugin", key = "library_path"),
+      (format = "ini", section = "RgpotPot", key = "engine_library"),
+      (format = "ini", section = "PluginPotential", key = "library_path")
+    ],
+    cliFlags = ["--potential-library"]
+  );
   schemaId @3 :Text = "";
   opaquePayload @4 :Data;
+  paramsPath @5 :Text = "" $Common.meta(
+    aliases = [
+      (format = "toml", section = "oracle.plugin", key = "params_path"),
+      (format = "ini", section = "RgpotPot", key = "params_path"),
+      (format = "ini", section = "PluginPotential", key = "params_path")
+    ],
+    cliFlags = ["--potential-params"]
+  );
 }
 
 # Presence-aware patch version of CommonMethodSpec using `unset | value` unions,

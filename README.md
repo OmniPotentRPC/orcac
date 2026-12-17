@@ -113,12 +113,9 @@ Parameters are unpacked flat Cap'n Proto messages. The root is
 
 The schema is vendored in `schema/potential.capnp` and
 `schema/common.capnp` and compiled with the vendored c-capnproto. It is
-pinned to **rgconf** commit `b6643e8`
-(`b6643e836abdb2891d6d0e3b74e99b2515e4cc53`, branch
-`feat/single-potential-schema`) through
-`subprojects/rgconf-schema.wrap`, not to `potentials-schema` as nwchemc and
-cpmdc are: `ORCAParams` and the `orca` arms exist only in the
-consolidated rgconf schema. The `schema-sync-*` tests check the vendored
+pinned to **rgconf** v0.4.0 commit `35b72927f5ffda8fdc90ad38f48e8eed983a2675` through
+`subprojects/rgconf-schema.wrap`. `ORCAParams` and the `orca` arms live in
+the consolidated rgconf schema. The `schema-sync-*` tests check the vendored
 files byte for byte against that commit when the archive can be fetched
 (`-Dschema_sync=auto`, the default; `disabled` skips the download).
 

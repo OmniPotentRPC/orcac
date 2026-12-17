@@ -107,9 +107,8 @@ class ReadmeAbiSurfaceTest(unittest.TestCase):
 
     def test_readme_names_the_schema_pin(self):
         readme = README.read_text(encoding="utf-8")
-        self.assertIn("b6643e8", readme)
+        self.assertIn("35b72927f5ffda8fdc90ad38f48e8eed983a2675", readme)
         self.assertIn("rgconf", readme)
-        self.assertIn("potentials-schema", readme)
 
 
 if __name__ == "__main__":
