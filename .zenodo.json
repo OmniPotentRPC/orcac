@@ -1,0 +1,29 @@
+{
+  "title": "orcac",
+  "description": "orcac is a stable C ABI shim for running ORCA as an rgpot quantum-chemistry engine through flat Cap'n Proto messages (ORCAParams, PotentialConfig, PotentialSpec). liborcac writes an EnGrad input, runs the orca executable in its own process group, and reads the .engrad file. Positions are Angstrom; energies and gradients are Hartree and Hartree/Bohr. ORCA 6.1 is the target.",
+  "upload_type": "software",
+  "version": "0.1.1",
+  "publication_date": "2026-12-17",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Goswami, Rohit",
+      "affiliation": "TurtleTech ehf",
+      "orcid": "0000-0002-2393-8056"
+    }
+  ],
+  "keywords": [
+    "ORCA",
+    "C ABI",
+    "Cap'n Proto",
+    "quantum chemistry",
+    "EnGrad"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/OmniPotentRPC/orcac",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    }
+  ]
+}

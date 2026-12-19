@@ -17,6 +17,7 @@ copybutton_prompt_text = r"\$ |>>> |\.\.\. "
 copybutton_prompt_is_regexp = True
 
 html_theme = "shibuya"
+html_baseurl = "https://omnipotentrpc.github.io/orcac/"
 html_extra_path = ["robots.txt", "llms.txt"]
 html_show_sourcelink = False
 sitemap_url_scheme = "{link}"
