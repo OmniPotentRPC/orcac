@@ -58,6 +58,7 @@ typedef struct orcac_child_status {
   int exit_code;  /* valid when exited */
   int signal;     /* terminating signal when not exited */
   int timed_out;  /* timeout_s passed and the group was signalled */
+  int status_unknown; /* host reaped the child; exit code was not observed */
   char problem[512]; /* non-empty when the run could not be started/waited */
 } orcac_child_status;
 
