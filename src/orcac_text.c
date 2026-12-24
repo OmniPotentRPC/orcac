@@ -8,9 +8,11 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <locale.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +53,11 @@ static int c_locale_enter(c_locale_scope *scope) {
   if (scope->c_loc == (locale_t)0)
     return -1;
   scope->previous = uselocale(scope->c_loc);
+  if (scope->previous == (locale_t)0) {
+    freelocale(scope->c_loc);
+    scope->c_loc = (locale_t)0;
+    return -1;
+  }
   return 0;
 }
 
@@ -71,11 +78,21 @@ typedef struct sbuf {
 static void sb_reserve(sbuf *sb, size_t extra) {
   if (sb->failed)
     return;
-  if (sb->len + extra + 1 <= sb->cap)
+  if (extra > SIZE_MAX - 1 || sb->len > SIZE_MAX - 1 - extra) {
+    sb->failed = 1;
+    return;
+  }
+  const size_t need = sb->len + extra + 1;
+  if (need <= sb->cap)
     return;
   size_t cap = sb->cap ? sb->cap : 256;
-  while (sb->len + extra + 1 > cap)
+  while (cap < need) {
+    if (cap > SIZE_MAX / 2) {
+      cap = need;
+      break;
+    }
     cap *= 2;
+  }
   char *grown = realloc(sb->data, cap);
   if (!grown) {
     sb->failed = 1;
@@ -118,8 +135,11 @@ static void sb_printf(sbuf *sb, const char *fmt, ...) {
   }
   sb_reserve(sb, (size_t)need);
   if (!sb->failed) {
-    vsnprintf(sb->data + sb->len, (size_t)need + 1, fmt, ap);
-    sb->len += (size_t)need;
+    const int wrote = vsnprintf(sb->data + sb->len, (size_t)need + 1, fmt, ap);
+    if (wrote < 0 || wrote != need)
+      sb->failed = 1;
+    else
+      sb->len += (size_t)wrote;
   }
   va_end(ap);
 }
@@ -172,8 +192,23 @@ int orcac_keywords_are_block(const char *keywords) {
   return 0;
 }
 
-static int has_line_break(const char *s) {
-  return s && strpbrk(s, "\r\n") != NULL;
+/* moinp is placed inside quotes. A control, '"' or '\\' ends the string
+ * or injects another directive. */
+static int moinp_unsafe(const char *s) {
+  if (!s)
+    return 0;
+  for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
+    if (*p < 0x20 || *p == 0x7f || *p == '"' || *p == '\\')
+      return 1;
+  return 0;
+}
+
+static int geometry_too_big(int n_atoms) {
+  if (n_atoms > INT_MAX / 3)
+    return 1;
+  if ((size_t)n_atoms > SIZE_MAX / (3u * sizeof(double)))
+    return 1;
+  return 0;
 }
 
 static int token_is_engrad(const char *b, const char *e) {
@@ -234,10 +269,15 @@ char *orcac_render(const orcac_config *cfg, int n_atoms, const double *pos_ang,
     set_err(err, errlen, "orcac: empty geometry");
     return NULL;
   }
+  if (geometry_too_big(n_atoms)) {
+    set_err(err, errlen, "orcac: geometry is too large");
+    return NULL;
+  }
   if (orcac_config_validate(cfg, err, errlen) != 0)
     return NULL;
-  if (has_line_break(moinp)) {
-    set_err(err, errlen, "orcac: moinp must not contain a line break");
+  if (moinp_unsafe(moinp)) {
+    set_err(err, errlen,
+            "orcac: moinp must be one pathname, without quotes or line breaks");
     return NULL;
   }
   for (int i = 0; i < n_atoms; ++i) {
@@ -246,8 +286,9 @@ char *orcac_render(const orcac_config *cfg, int n_atoms, const double *pos_ang,
               atomic_numbers[i]);
       return NULL;
     }
+    const size_t base = (size_t)i * 3u;
     for (int k = 0; k < 3; ++k) {
-      if (!isfinite(pos_ang[3 * i + k])) {
+      if (!isfinite(pos_ang[base + (size_t)k])) {
         set_err(err, errlen, "orcac: coordinate %d of atom %d is not finite",
                 k, i);
         return NULL;
@@ -288,10 +329,11 @@ char *orcac_render(const orcac_config *cfg, int n_atoms, const double *pos_ang,
   }
   sb_printf(&sb, "* xyz %d %d\n", cfg->charge, cfg->multiplicity);
   for (int i = 0; i < n_atoms; ++i) {
+    const size_t base = (size_t)i * 3u;
     char x[48], y[48], z[48];
-    coordinate_text(pos_ang[3 * i], x);
-    coordinate_text(pos_ang[3 * i + 1], y);
-    coordinate_text(pos_ang[3 * i + 2], z);
+    coordinate_text(pos_ang[base], x);
+    coordinate_text(pos_ang[base + 1], y);
+    coordinate_text(pos_ang[base + 2], z);
     sb_printf(&sb, "%-2s %18s %18s %18s\n",
               orcac_element_symbol(atomic_numbers[i]), x, y, z);
   }
@@ -359,20 +401,30 @@ static int next_token(const char **p, const char *e, char *tok, size_t cap) {
   const char *b = s;
   while (s < e && !isspace((unsigned char)*s))
     ++s;
-  size_t n = (size_t)(s - b);
-  if (n >= cap)
-    n = cap - 1;
+  const size_t n = (size_t)(s - b);
+  *p = s;
+  if (n >= cap) {
+    if (cap > 0)
+      tok[0] = '\0';
+    return -1;
+  }
   memcpy(tok, b, n);
   tok[n] = '\0';
-  *p = s;
   return 1;
 }
 
 static int parse_real(const char *tok, double *out) {
+  /* strtod accepts hex floats (0x1p+1). ORCA writes decimal text. */
+  for (const unsigned char *s = (const unsigned char *)tok; *s; ++s)
+    if (*s == 'x' || *s == 'X' || *s == 'p' || *s == 'P')
+      return -1;
   char *end = NULL;
   errno = 0;
   const double v = strtod(tok, &end);
   if (end == tok || *end != '\0')
+    return -1;
+  /* Underflow to zero is not the value that was written. */
+  if (errno == ERANGE && v == 0.0)
     return -1;
   *out = v;
   return 0;
@@ -452,7 +504,15 @@ static int engrad_parse_locked(const char *text, size_t length, int n_atoms,
       }
       break;
     case SEC_GRADIENT:
-      while (next_token(&q, e, tok, sizeof(tok))) {
+      for (;;) {
+        const int nt = next_token(&q, e, tok, sizeof(tok));
+        if (nt < 0) {
+          set_err(err, errlen,
+                  "orcac: malformed .engrad: a gradient token is too long");
+          return -1;
+        }
+        if (nt == 0)
+          break;
         double v = 0.0;
         if (parse_real(tok, &v)) {
           set_err(err, errlen,
@@ -472,6 +532,18 @@ static int engrad_parse_locked(const char *text, size_t length, int n_atoms,
         set_err(err, errlen,
                 "orcac: malformed .engrad: a coordinate line does not start "
                 "with an atomic number");
+        return -1;
+      }
+      const long zmax = (long)(sizeof(k_symbols) / sizeof(k_symbols[0]));
+      if (z < 1 || z > zmax) {
+        set_err(err, errlen,
+                "orcac: malformed .engrad: atomic number %ld is outside 1..%ld",
+                z, zmax);
+        return -1;
+      }
+      if (ncoord == INT_MAX) {
+        set_err(err, errlen,
+                "orcac: malformed .engrad: too many coordinate lines");
         return -1;
       }
       if (ncoord < n_atoms && atomic_numbers)
@@ -524,6 +596,10 @@ int orcac_engrad_parse(const char *text, size_t length, int n_atoms,
                        int *atomic_numbers, char *err, size_t errlen) {
   if (!text || n_atoms < 1 || !energy_h || !grad_h_bohr) {
     set_err(err, errlen, "orcac: invalid argument to the .engrad parser");
+    return -1;
+  }
+  if (geometry_too_big(n_atoms)) {
+    set_err(err, errlen, "orcac: geometry is too large");
     return -1;
   }
   c_locale_scope scope;

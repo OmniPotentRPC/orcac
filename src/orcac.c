@@ -10,6 +10,7 @@
 #include <ftw.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,23 @@ static const char k_base[] = "orcac";
 static const char k_guess[] = "orcac_guess.gbw";
 
 static _Thread_local char g_last_error[ORCAC_ERR_CAP] = "";
+
+/* strerror() is not safe across the sessions that run in parallel threads. */
+static void errno_text(int err, char *dst, size_t n) {
+  if (n == 0)
+    return;
+  dst[0] = '\0';
+#if defined(__GLIBC__)
+  const char *msg = strerror_r(err, dst, n);
+  if (msg != NULL && msg != dst)
+    snprintf(dst, n, "%s", msg);
+#else
+  if (strerror_r(err, dst, n) != 0 && dst[0] == '\0')
+    snprintf(dst, n, "errno %d", err);
+#endif
+  if (dst[0] == '\0')
+    snprintf(dst, n, "errno %d", err);
+}
 
 void orcac_set_error(const char *fmt, ...) {
   va_list ap;
@@ -64,6 +82,8 @@ static char *dup_str(const char *s) {
 
 static char *join_path(const char *dir, const char *name) {
   const size_t a = strlen(dir), b = strlen(name);
+  if (a > SIZE_MAX - 2 || b > SIZE_MAX - 2 - a)
+    return NULL;
   char *out = malloc(a + b + 2);
   if (!out)
     return NULL;
@@ -94,8 +114,10 @@ static int is_directory(const char *path) {
 /* Absolute form of path without resolving symlinks. */
 static int absolute_path(const char *path, char *out, size_t cap) {
   if (path[0] == '/') {
-    if (strlen(path) + 1 > cap)
+    if (strlen(path) + 1 > cap) {
+      errno = ENAMETOOLONG;
       return -1;
+    }
     memcpy(out, path, strlen(path) + 1);
     return 0;
   }
@@ -103,7 +125,12 @@ static int absolute_path(const char *path, char *out, size_t cap) {
   if (!getcwd(cwd, sizeof(cwd)))
     return -1;
   const int n = snprintf(out, cap, "%s/%s", cwd, path);
-  return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+  if (n < 0 || (size_t)n >= cap) {
+    if (n >= 0)
+      errno = ENAMETOOLONG;
+    return -1;
+  }
+  return 0;
 }
 
 static char *read_file(const char *path, size_t *length) {
@@ -115,23 +142,40 @@ static char *read_file(const char *path, size_t *length) {
   char *buf = malloc(cap);
   if (!buf) {
     fclose(f);
+    errno = ENOMEM;
     return NULL;
   }
   for (;;) {
+    if (len > SIZE_MAX - 4097) {
+      free(buf);
+      fclose(f);
+      errno = ENOMEM;
+      return NULL;
+    }
     if (len + 4096 + 1 > cap) {
-      cap *= 2;
-      char *grown = realloc(buf, cap);
+      const size_t exact = len + 4096 + 1;
+      const size_t next = cap > SIZE_MAX / 2 ? exact : cap * 2;
+      char *grown = realloc(buf, next < exact ? exact : next);
       if (!grown) {
         free(buf);
         fclose(f);
+        errno = ENOMEM;
         return NULL;
       }
       buf = grown;
+      cap = next < exact ? exact : next;
     }
     const size_t got = fread(buf + len, 1, 4096, f);
     len += got;
     if (got < 4096)
       break;
+  }
+  if (ferror(f)) {
+    const int e = errno ? errno : EIO;
+    free(buf);
+    fclose(f);
+    errno = e;
+    return NULL;
   }
   fclose(f);
   buf[len] = '\0';
@@ -139,33 +183,61 @@ static char *read_file(const char *path, size_t *length) {
   return buf;
 }
 
-/* Last max_bytes of a file, cut at a line start. Never NULL. */
+/* Last max_bytes of a file, cut at a line start. NULL only when the
+ * fallback string cannot be allocated. */
 static char *file_tail(const char *path, size_t max_bytes) {
-  size_t len = 0;
-  char *all = read_file(path, &len);
-  if (!all)
+  FILE *f = fopen(path, "rb");
+  if (!f)
     return dup_str("(not written)");
+  if (max_bytes < 1)
+    max_bytes = 1;
+  char *buf = malloc(max_bytes + 1);
+  if (!buf) {
+    fclose(f);
+    return dup_str("(out of memory)");
+  }
+  char tmp[4096];
+  size_t len = 0;
+  int partial = 0;
+  size_t got;
+  while ((got = fread(tmp, 1, sizeof tmp, f)) > 0) {
+    if (!partial && len + got <= max_bytes) {
+      memcpy(buf + len, tmp, got);
+      len += got;
+      continue;
+    }
+    partial = 1;
+    if (got >= max_bytes) {
+      memcpy(buf, tmp + (got - max_bytes), max_bytes);
+    } else {
+      const size_t keep = max_bytes - got;
+      if (len > keep)
+        memmove(buf, buf + (len - keep), keep);
+      memcpy(buf + keep, tmp, got);
+    }
+    len = max_bytes;
+  }
+  const int bad = ferror(f);
+  fclose(f);
   if (len == 0) {
-    free(all);
-    return dup_str("(empty)");
+    free(buf);
+    return dup_str(bad ? "(not written)" : "(empty)");
   }
-  const char *start = all;
-  if (len > max_bytes) {
-    start = all + (len - max_bytes);
-    const char *nl = strchr(start, '\n');
-    if (nl && nl[1])
-      start = nl + 1;
+  size_t start = 0;
+  if (partial) {
+    const void *nl = memchr(buf, '\n', len);
+    if (nl) {
+      const size_t i = (size_t)((const char *)nl - buf);
+      if (i + 1 < len)
+        start = i + 1;
+    }
   }
-  size_t n = strlen(start);
-  while (n > 0 && (start[n - 1] == '\n' || start[n - 1] == '\r'))
+  size_t n = len - start;
+  while (n > 0 && (buf[start + n - 1] == '\n' || buf[start + n - 1] == '\r'))
     --n;
-  char *out = malloc(n + 1);
-  if (out) {
-    memcpy(out, start, n);
-    out[n] = '\0';
-  }
-  free(all);
-  return out ? out : dup_str("(out of memory)");
+  memmove(buf, buf + start, n);
+  buf[n] = '\0';
+  return buf;
 }
 
 static int copy_file(const char *from, const char *to) {
@@ -194,6 +266,8 @@ static int copy_file(const char *from, const char *to) {
   fclose(in);
   if (fclose(out) != 0)
     rc = -1;
+  if (rc != 0)
+    remove(to);
   return rc;
 }
 
@@ -202,7 +276,9 @@ static int remove_entry(const char *path, const struct stat *sb, int flag,
   (void)sb;
   (void)flag;
   (void)ftw;
-  return remove(path);
+  /* Keep walking so one busy file does not abandon the rest of the tree. */
+  (void)remove(path);
+  return 0;
 }
 
 static void remove_tree(const char *dir) {
@@ -345,8 +421,9 @@ static char *make_run_dir(const orcac_config *cfg, char *err, size_t errlen) {
   char abs_parent[PATH_MAX];
   if (absolute_path(parent, abs_parent, sizeof(abs_parent)) != 0 ||
       mkdir_p(abs_parent) != 0) {
-    snprintf(err, errlen, "orcac: scratch directory %s: %s", parent,
-             strerror(errno));
+    char em[96];
+    errno_text(errno, em, sizeof(em));
+    snprintf(err, errlen, "orcac: scratch directory %s: %s", parent, em);
     return NULL;
   }
   char *pattern = join_path(abs_parent, "orcac-XXXXXX");
@@ -355,8 +432,10 @@ static char *make_run_dir(const orcac_config *cfg, char *err, size_t errlen) {
     return NULL;
   }
   if (!mkdtemp(pattern)) {
+    char em[96];
+    errno_text(errno, em, sizeof(em));
     snprintf(err, errlen, "orcac: could not create a directory under %s: %s",
-             abs_parent, strerror(errno));
+             abs_parent, em);
     free(pattern);
     return NULL;
   }
@@ -551,6 +630,8 @@ int orcac_session_reset(OrcaCSession *session) {
   }
   drop_guess(session);
   session->last_reused = 0;
+  session_error(session, "");
+  orcac_set_error("%s", "");
   return 0;
 }
 
@@ -572,6 +653,8 @@ int orcac_session_set_charge_multiplicity(OrcaCSession *session, int charge,
     session->cfg.multiplicity = multiplicity;
     drop_guess(session);
   }
+  session_error(session, "");
+  orcac_set_error("%s", "");
   return 0;
 }
 
@@ -612,18 +695,22 @@ static void free_paths(run_paths *p) {
 static void fail_run(OrcaCSession *s, const run_paths *p, const char *what) {
   char *err_tail = file_tail(p->err, ORCAC_TAIL_BYTES);
   char *out_tail = file_tail(p->out, ORCAC_TAIL_BYTES);
+  const char *err_s = err_tail ? err_tail : "(out of memory)";
+  const char *out_s = out_tail ? out_tail : "(out of memory)";
+  const char *inp = p->inp ? p->inp : "";
+  const char *why = what ? what : "";
   const char *fmt =
       "orcac: %s\n  input: %s\n  stderr tail:\n%s\n  output tail:\n%s";
-  const int n = snprintf(NULL, 0, fmt, what, p->inp, err_tail, out_tail);
+  const int n = snprintf(NULL, 0, fmt, why, inp, err_s, out_s);
   char *text = n >= 0 ? malloc((size_t)n + 1) : NULL;
   if (text) {
-    snprintf(text, (size_t)n + 1, fmt, what, p->inp, err_tail, out_tail);
+    snprintf(text, (size_t)n + 1, fmt, why, inp, err_s, out_s);
     free(s->error);
     s->error = text;
   } else {
-    session_error(s, what);
+    session_error(s, why);
   }
-  orcac_set_error("%s", s->error);
+  orcac_set_error("%s", s->error ? s->error : why);
   free(err_tail);
   free(out_tail);
 }
@@ -631,8 +718,9 @@ static void fail_run(OrcaCSession *s, const run_paths *p, const char *what) {
 static int remove_stale(OrcaCSession *s, const run_paths *p, const char *path) {
   if (remove(path) != 0 && errno != ENOENT) {
     char what[PATH_MAX + 128];
-    snprintf(what, sizeof(what), "could not remove stale %s: %s", path,
-             strerror(errno));
+    char em[96];
+    errno_text(errno, em, sizeof(em));
+    snprintf(what, sizeof(what), "could not remove stale %s: %s", path, em);
     fail_run(s, p, what);
     return -1;
   }
@@ -681,10 +769,20 @@ static int attempt(OrcaCSession *s, const run_paths *p, int n_atoms,
   }
 
   size_t out_len = 0;
+  errno = 0;
   char *out_text = read_file(p->out, &out_len);
+  if (!out_text && errno != ENOENT) {
+    const int e = errno;
+    char em[96];
+    errno_text(e, em, sizeof(em));
+    char what[PATH_MAX + 128];
+    snprintf(what, sizeof(what), "could not read %s: %s", p->out, em);
+    fail_run(s, p, what);
+    return e == ENOMEM ? ATTEMPT_FATAL : ATTEMPT_RETRYABLE;
+  }
   const int scf_bad = out_text && orcac_scf_failed(out_text, out_len);
   free(out_text);
-  if (!child.exited) {
+  if (!child.status_unknown && !child.exited) {
     char what[128];
     snprintf(what, sizeof(what), "orca was killed by signal %d%s",
              child.signal, scf_bad ? " after an unconverged SCF" : "");
@@ -698,7 +796,7 @@ static int attempt(OrcaCSession *s, const run_paths *p, int n_atoms,
     fail_run(s, p, what);
     return ATTEMPT_RETRYABLE;
   }
-  if (child.exit_code != 0) {
+  if (!child.status_unknown && child.exit_code != 0) {
     char what[128];
     snprintf(what, sizeof(what), "orca exited with status %d%s",
              child.exit_code,
@@ -709,13 +807,21 @@ static int attempt(OrcaCSession *s, const run_paths *p, int n_atoms,
   }
 
   size_t eg_len = 0;
+  errno = 0;
   char *eg = read_file(p->engrad, &eg_len);
   if (!eg) {
-    char what[PATH_MAX + 64];
-    snprintf(what, sizeof(what), "orca finished without writing %s",
-             p->engrad);
+    const int e = errno;
+    char what[PATH_MAX + 128];
+    if (e == ENOENT)
+      snprintf(what, sizeof(what), "orca finished without writing %s",
+               p->engrad);
+    else {
+      char em[96];
+      errno_text(e, em, sizeof(em));
+      snprintf(what, sizeof(what), "could not read %s: %s", p->engrad, em);
+    }
     fail_run(s, p, what);
-    return ATTEMPT_RETRYABLE;
+    return e == ENOMEM ? ATTEMPT_FATAL : ATTEMPT_RETRYABLE;
   }
   int *numbers = malloc(sizeof(int) * (size_t)n_atoms);
   if (!numbers) {
@@ -743,10 +849,28 @@ static int attempt(OrcaCSession *s, const run_paths *p, int n_atoms,
 
 static int check_spin(const orcac_config *cfg, int n, const int *z,
                       char *err, size_t errlen) {
-  long protons = 0;
-  for (int i = 0; i < n; ++i)
-    protons += z[i];
-  const long electrons = protons - cfg->charge;
+  unsigned long protons = 0;
+  for (int i = 0; i < n; ++i) {
+    if (z[i] < 1) {
+      snprintf(err, errlen, "orcac: atomic number %d is not positive", z[i]);
+      return -1;
+    }
+    if (protons > ULONG_MAX - (unsigned long)z[i]) {
+      snprintf(err, errlen, "orcac: proton count overflows");
+      return -1;
+    }
+    protons += (unsigned long)z[i];
+  }
+  if (protons > (unsigned long)LONG_MAX) {
+    snprintf(err, errlen, "orcac: proton count overflows");
+    return -1;
+  }
+  const long p = (long)protons;
+  if (cfg->charge < 0 && p > LONG_MAX + cfg->charge) {
+    snprintf(err, errlen, "orcac: electron count overflows");
+    return -1;
+  }
+  const long electrons = p - cfg->charge;
   const long unpaired = (long)cfg->multiplicity - 1;
   if (electrons < 0 || electrons < unpaired ||
       (electrons - unpaired) % 2 != 0) {
@@ -774,6 +898,12 @@ static OrcaCResult evaluate(OrcaCSession *s, int n_atoms, const double *pos,
   }
   if (n_atoms < 1 || !pos || !z) {
     orcac_set_error("orcac: empty geometry");
+    session_error(s, orcac_last_error());
+    return fail_result(orcac_last_error());
+  }
+  if (n_atoms > INT_MAX / 3 ||
+      (size_t)n_atoms > SIZE_MAX / (3u * sizeof(double))) {
+    orcac_set_error("orcac: geometry is too large");
     session_error(s, orcac_last_error());
     return fail_result(orcac_last_error());
   }

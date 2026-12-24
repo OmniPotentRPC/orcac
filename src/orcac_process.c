@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -53,10 +54,33 @@ static double next_pause(double pause) {
   return pause > 0.05 ? 0.05 : pause;
 }
 
+/* strerror() races when two sessions fail on different threads. */
+static void errno_text(int err, char *dst, size_t n) {
+  if (n == 0)
+    return;
+  dst[0] = '\0';
+#if defined(__GLIBC__)
+  const char *msg = strerror_r(err, dst, n);
+  if (msg != NULL && msg != dst)
+    snprintf(dst, n, "%s", msg);
+#else
+  if (strerror_r(err, dst, n) != 0 && dst[0] == '\0')
+    snprintf(dst, n, "errno %d", err);
+#endif
+  if (dst[0] == '\0')
+    snprintf(dst, n, "errno %d", err);
+}
+
 static int open_above(int fd) {
   if (fd < 0 || fd > 2)
     return fd;
   const int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  if (moved < 0) {
+    const int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+  }
   close(fd);
   return moved;
 }
@@ -85,8 +109,8 @@ static int group_alive(pid_t pgid) {
   return rc == 0 || errno != ESRCH;
 }
 
-/* 1 when the child was reaped within budget (<0: no limit), 0 on timeout,
- * -1 when waitpid failed. */
+/* 1 reaped, 0 timeout, -1 waitpid failed, -2 the leader is gone and its
+ * status was not observed. budget < 0 waits without a limit. */
 static int wait_leader(pid_t pid, int *wait_status, double budget) {
   const double deadline = budget < 0.0 ? 0.0 : now_s() + budget;
   double pause = 0.001;
@@ -97,6 +121,16 @@ static int wait_leader(pid_t pid, int *wait_status, double budget) {
     } while (got < 0 && errno == EINTR);
     if (got == pid)
       return 1;
+    if (got < 0 && errno == ECHILD) {
+      int alive;
+      do {
+        alive = kill(pid, 0);
+      } while (alive != 0 && errno == EINTR);
+      /* Still exists, but this process is not its parent. */
+      if (alive == 0 || errno == EPERM)
+        return -1;
+      return -2;
+    }
     if (got < 0)
       return -1;
     if (budget >= 0.0) {
@@ -111,8 +145,7 @@ static int wait_leader(pid_t pid, int *wait_status, double budget) {
   }
 }
 
-/* Waits until the leader is reaped and the group is empty, or budget passes.
- * 1 done, 0 timeout. */
+/* 1 done, 0 timeout, -1 waitpid failed. */
 static int wait_group(pid_t pid, int *wait_status, double budget,
                       int *leader_reaped) {
   const double deadline = now_s() + budget;
@@ -125,6 +158,8 @@ static int wait_group(pid_t pid, int *wait_status, double budget,
       } while (got < 0 && errno == EINTR);
       if (got == pid || (got < 0 && errno == ECHILD))
         *leader_reaped = 1;
+      else if (got < 0)
+        return -1;
     }
     if (*leader_reaped && !group_alive(pid))
       return 1;
@@ -133,6 +168,62 @@ static int wait_group(pid_t pid, int *wait_status, double budget,
       return 0;
     sleep_s(pause < left ? pause : left);
     pause = next_pause(pause);
+  }
+}
+
+/* 1 full word, 0 EOF, -1 error, -2 timeout. budget < 0 blocks in read. */
+static int read_full(int fd, void *buf, size_t n, double budget) {
+  unsigned char *p = (unsigned char *)buf;
+  size_t gotn = 0;
+  const double deadline = budget < 0.0 ? 0.0 : now_s() + budget;
+  while (gotn < n) {
+    if (budget >= 0.0) {
+      const double left = deadline - now_s();
+      if (left <= 0.0)
+        return -2;
+      int ms = 2000000000;
+      if (left < 2.0e6) {
+        ms = (int)(left * 1000.0);
+        if (ms < 1)
+          ms = 1;
+      }
+      struct pollfd pfd;
+      int pr;
+      pfd.fd = fd;
+      pfd.events = POLLIN;
+      do {
+        pr = poll(&pfd, 1, ms);
+      } while (pr < 0 && errno == EINTR);
+      if (pr < 0)
+        return -1;
+      if (pr == 0)
+        continue;
+    }
+    ssize_t got;
+    do {
+      got = read(fd, p + gotn, n - gotn);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0)
+      return -1;
+    if (got == 0)
+      return gotn == 0 ? 0 : -1;
+    gotn += (size_t)got;
+  }
+  return 1;
+}
+
+/* Kill any helper the leader left behind. A clean exit leaves the group
+ * empty, so this is one probe. */
+static void reap_leftovers(pid_t pid, orcac_child_status *status) {
+  if (pid <= 1 || !group_alive(pid))
+    return;
+  signal_group(pid, SIGKILL);
+  int reaped = 1;
+  int ws = 0;
+  if (wait_group(pid, &ws, k_reap_grace_s, &reaped) != 1 &&
+      status->problem[0] == '\0') {
+    snprintf(status->problem, sizeof(status->problem),
+             "orca exited but its process group could not be reaped");
   }
 }
 
@@ -147,9 +238,10 @@ void orcac_run_child(const char *executable, const char *input_name,
   const int err_fd = open_above(
       open(err_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
   if (in_fd < 0 || out_fd < 0 || err_fd < 0) {
+    char em[96];
+    errno_text(errno, em, sizeof(em));
     snprintf(status->problem, sizeof(status->problem),
-             "could not open the standard streams of orca: %s",
-             strerror(errno));
+             "could not open the standard streams of orca: %s", em);
     if (in_fd >= 0)
       close(in_fd);
     if (out_fd >= 0)
@@ -162,17 +254,41 @@ void orcac_run_child(const char *executable, const char *input_name,
   /* exec failures are reported through a close-on-exec pipe. */
   int report[2];
   if (pipe(report) != 0) {
-    snprintf(status->problem, sizeof(status->problem), "pipe failed: %s",
-             strerror(errno));
+    char em[96];
+    errno_text(errno, em, sizeof(em));
+    snprintf(status->problem, sizeof(status->problem), "pipe failed: %s", em);
     close(in_fd);
     close(out_fd);
     close(err_fd);
     return;
   }
-  fcntl(report[0], F_SETFD, FD_CLOEXEC);
-  fcntl(report[1], F_SETFD, FD_CLOEXEC);
+  if (fcntl(report[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(report[1], F_SETFD, FD_CLOEXEC) != 0) {
+    const int saved = errno;
+    close(report[0]);
+    close(report[1]);
+    close(in_fd);
+    close(out_fd);
+    close(err_fd);
+    char em[96];
+    errno_text(saved, em, sizeof(em));
+    snprintf(status->problem, sizeof(status->problem), "pipe failed: %s", em);
+    return;
+  }
   const int report_w = open_above(report[1]);
   const int report_r = report[0];
+  if (report_w < 0) {
+    const int saved = errno;
+    close(report_r);
+    close(in_fd);
+    close(out_fd);
+    close(err_fd);
+    char em[96];
+    errno_text(saved, em, sizeof(em));
+    snprintf(status->problem, sizeof(status->problem),
+             "could not move the exec report pipe: %s", em);
+    return;
+  }
 
   const long max_fd = sysconf(_SC_OPEN_MAX);
   char *argv[3];
@@ -190,11 +306,23 @@ void orcac_run_child(const char *executable, const char *input_name,
       (void)n;
       _exit(126);
     }
-    /* Keep the report pipe open across the sweep; it is close-on-exec. */
-    if (report_w > 3) {
-      if (dup2(report_w, 3) < 0)
+    /* dup2 clears close-on-exec. fd 3 must close on a successful exec so
+     * the parent observes EOF, and the original descriptor must not keep
+     * the pipe open. */
+    if (report_w != 3) {
+      if (dup2(report_w, 3) < 0) {
+        err = errno;
+        ssize_t n = write(report_w, &err, sizeof(err));
+        (void)n;
         _exit(126);
-      fcntl(3, F_SETFD, FD_CLOEXEC);
+      }
+      close(report_w);
+    }
+    if (fcntl(3, F_SETFD, FD_CLOEXEC) != 0) {
+      err = errno;
+      ssize_t n = write(3, &err, sizeof(err));
+      (void)n;
+      _exit(126);
     }
 #if defined(__linux__) && defined(SYS_close_range)
     if (syscall(SYS_close_range, 4U, ~0U, 0U) != 0) {
@@ -224,8 +352,9 @@ void orcac_run_child(const char *executable, const char *input_name,
   close(err_fd);
   close(report_w);
   if (pid < 0) {
-    snprintf(status->problem, sizeof(status->problem), "fork failed: %s",
-             strerror(errno));
+    char em[96];
+    errno_text(errno, em, sizeof(em));
+    snprintf(status->problem, sizeof(status->problem), "fork failed: %s", em);
     close(report_r);
     return;
   }
@@ -233,28 +362,65 @@ void orcac_run_child(const char *executable, const char *input_name,
    * (already exec'd) and ESRCH (already gone) need no repair. */
   (void)setpgid(pid, pid);
 
+  const double t0 = timeout_s > 0.0 ? now_s() : 0.0;
   int child_errno = 0;
-  ssize_t got;
-  do {
-    got = read(report_r, &child_errno, sizeof(child_errno));
-  } while (got < 0 && errno == EINTR);
+  const int reported =
+      read_full(report_r, &child_errno, sizeof(child_errno),
+                timeout_s > 0.0 ? timeout_s : -1.0);
   close(report_r);
-  if (got == (ssize_t)sizeof(child_errno)) {
+  if (reported < 0) {
+    int reaped = 0;
     int ws = 0;
-    wait_leader(pid, &ws, -1.0);
+    status->timed_out = reported == -2;
+    signal_group(pid, SIGKILL);
+    (void)wait_group(pid, &ws, k_reap_grace_s, &reaped);
+    if (reported == -2)
+      snprintf(status->problem, sizeof(status->problem),
+               "orca timed out after %g s before exec finished", timeout_s);
+    else
+      snprintf(status->problem, sizeof(status->problem),
+               "could not read the exec status pipe");
+    return;
+  }
+  if (reported == 1) {
+    int ws = 0;
+    (void)wait_leader(pid, &ws, -1.0);
+    char em[96];
+    errno_text(child_errno, em, sizeof(em));
     snprintf(status->problem, sizeof(status->problem),
-             "could not start %s: %s", executable, strerror(child_errno));
+             "could not start %s: %s", executable, em);
+    reap_leftovers(pid, status);
     return;
   }
   status->started = 1;
 
   int wait_status = 0;
-  const double budget = timeout_s > 0.0 ? timeout_s : -1.0;
+  double budget = -1.0;
+  if (timeout_s > 0.0) {
+    const double left = timeout_s - (now_s() - t0);
+    budget = left > 0.0 ? left : 0.0;
+  }
   const int first = wait_leader(pid, &wait_status, budget);
+  if (first == -2) {
+    int reaped = 1;
+    if (group_alive(pid)) {
+      signal_group(pid, SIGKILL);
+      (void)wait_group(pid, &wait_status, k_reap_grace_s, &reaped);
+    }
+    if (group_alive(pid)) {
+      snprintf(status->problem, sizeof(status->problem),
+               "orca's exit status was lost and its process group could not "
+               "be reaped");
+      return;
+    }
+    status->status_unknown = 1;
+    status->started = 1;
+    return;
+  }
   if (first < 0) {
     signal_group(pid, SIGKILL);
     int reaped = 0;
-    wait_group(pid, &wait_status, k_reap_grace_s, &reaped);
+    (void)wait_group(pid, &wait_status, k_reap_grace_s, &reaped);
     snprintf(status->problem, sizeof(status->problem), "waitpid failed");
     return;
   }
@@ -262,7 +428,7 @@ void orcac_run_child(const char *executable, const char *input_name,
     status->timed_out = 1;
     signal_group(pid, SIGTERM);
     int reaped = 0;
-    if (wait_group(pid, &wait_status, k_term_grace_s, &reaped)) {
+    if (wait_group(pid, &wait_status, k_term_grace_s, &reaped) == 1) {
       snprintf(status->problem, sizeof(status->problem),
                "orca timed out after %g s; the process group was sent SIGTERM",
                timeout_s);
@@ -280,7 +446,7 @@ void orcac_run_child(const char *executable, const char *input_name,
     snprintf(status->problem, sizeof(status->problem),
              "orca timed out after %g s; the process group was sent SIGTERM "
              "and then SIGKILL%s",
-             timeout_s, dead ? "" : "; the process could not be reaped");
+             timeout_s, dead == 1 ? "" : "; the process could not be reaped");
     return;
   }
   if (WIFEXITED(wait_status)) {
@@ -292,4 +458,5 @@ void orcac_run_child(const char *executable, const char *input_name,
     snprintf(status->problem, sizeof(status->problem),
              "waitpid returned an unexpected status");
   }
+  reap_leftovers(pid, status);
 }

@@ -31,6 +31,11 @@ static void set_err(char *err, size_t errlen, const char *fmt, ...) {
 }
 
 int orcac_config_set_text(char **slot, const char *text, size_t length) {
+  if (!slot || length == (size_t)-1)
+    return -1;
+  /* A NUL inside the counted bytes would truncate every later C-string use. */
+  if (length > 0 && (text == NULL || memchr(text, '\0', length) != NULL))
+    return -2;
   char *copy = malloc(length + 1);
   if (!copy)
     return -1;
@@ -164,8 +169,21 @@ int orcac_config_same_wavefunction(const orcac_config *a,
 /* ---- Cap'n Proto ---- */
 
 static int copy_text(char **slot, capn_text t) {
-  return orcac_config_set_text(slot, t.str ? t.str : "",
-                               t.len > 0 ? (size_t)t.len : 0);
+  if (t.len < 0)
+    return -2;
+  if (t.len == 0)
+    return orcac_config_set_text(slot, "", 0);
+  return orcac_config_set_text(slot, t.str, (size_t)t.len);
+}
+
+static int fail_text(int rc, char *err, size_t errlen) {
+  if (rc == 0)
+    return 0;
+  if (rc == -2)
+    set_err(err, errlen, "orcac: invalid Cap'n Proto text field");
+  else
+    set_err(err, errlen, "orcac: out of memory");
+  return -1;
 }
 
 static int open_root(struct capn *arena, const void *buf, size_t len,
@@ -188,6 +206,11 @@ static int open_root(struct capn *arena, const void *buf, size_t len,
     set_err(err, errlen, "orcac: %s has no root struct", what);
     return -1;
   }
+  if (root->type != CAPN_STRUCT) {
+    capn_free(arena);
+    set_err(err, errlen, "orcac: %s root is not a struct", what);
+    return -1;
+  }
   return 0;
 }
 
@@ -201,12 +224,12 @@ static int read_orca_params(ORCAParams_ptr ptr, orcac_config *out, char *err,
     set_err(err, errlen, "orcac: out of memory");
     return -1;
   }
-  if (copy_text(&cfg.executable, p.executable) ||
-      copy_text(&cfg.method, p.method) || copy_text(&cfg.basis, p.basis) ||
-      copy_text(&cfg.keywords, p.keywords) ||
-      copy_text(&cfg.scratch_dir, p.scratchDir)) {
+  if (fail_text(copy_text(&cfg.executable, p.executable), err, errlen) ||
+      fail_text(copy_text(&cfg.method, p.method), err, errlen) ||
+      fail_text(copy_text(&cfg.basis, p.basis), err, errlen) ||
+      fail_text(copy_text(&cfg.keywords, p.keywords), err, errlen) ||
+      fail_text(copy_text(&cfg.scratch_dir, p.scratchDir), err, errlen)) {
     orcac_config_free(&cfg);
-    set_err(err, errlen, "orcac: out of memory");
     return -1;
   }
   cfg.charge = p.charge;
@@ -246,6 +269,16 @@ static const char *relativity_keyword(const char *name) {
       return k;
   }
   return NULL;
+}
+
+static int basis_is_planewave(const char *s, int len) {
+  static const char lit[] = "planewave";
+  if (!s || len != (int)(sizeof(lit) - 1))
+    return 0;
+  for (int i = 0; i < len; ++i)
+    if (tolower((unsigned char)s[i]) != (unsigned char)lit[i])
+      return 0;
+  return 1;
 }
 
 /* Lower CommonMethodSpec into cfg. Values the ORCA arm already sets win:
@@ -307,27 +340,44 @@ static int lower_common(CommonMethodSpec_ptr ptr, orcac_config *cfg, char *err,
     }
     const capn_text none = {0, "", NULL};
     capn_text xc = capn_get_text(c.xcFunctionals, 0, none);
-    if (copy_text(&cfg->method, xc)) {
-      set_err(err, errlen, "orcac: out of memory");
+    if (fail_text(copy_text(&cfg->method, xc), err, errlen))
       return -1;
-    }
   }
   if (c.basisSet.len > 0 && blank(cfg->basis)) {
-    if (c.basisSet.len == 9 && strncmp(c.basisSet.str, "planewave", 9) == 0) {
+    if (!c.basisSet.str ||
+        memchr(c.basisSet.str, '\0', (size_t)c.basisSet.len) != NULL) {
+      set_err(err, errlen, "orcac: invalid Cap'n Proto text field");
+      return -1;
+    }
+    if (basis_is_planewave(c.basisSet.str, c.basisSet.len)) {
       set_err(err, errlen, "orcac: common.basisSet = planewave has no ORCA "
                            "lowering");
       return -1;
     }
-    if (copy_text(&cfg->basis, c.basisSet)) {
-      set_err(err, errlen, "orcac: out of memory");
+    if (fail_text(copy_text(&cfg->basis, c.basisSet), err, errlen))
       return -1;
-    }
   }
   if ((c.hasCharge || c.charge != 0) && cfg->charge == 0)
     cfg->charge = c.charge;
+  if (c.spinMultiplicity < 0) {
+    set_err(err, errlen,
+            "orcac: common.spinMultiplicity must be at least 1, got %d",
+            c.spinMultiplicity);
+    return -1;
+  }
   if (c.spinMultiplicity > 0 && cfg->multiplicity == 1)
     cfg->multiplicity = c.spinMultiplicity;
   if (c.relativityMethod.len > 0) {
+    if (!c.relativityMethod.str ||
+        memchr(c.relativityMethod.str, '\0',
+               (size_t)c.relativityMethod.len) != NULL ||
+        memchr(c.relativityMethod.str, '\n',
+               (size_t)c.relativityMethod.len) != NULL ||
+        memchr(c.relativityMethod.str, '\r',
+               (size_t)c.relativityMethod.len) != NULL) {
+      set_err(err, errlen, "orcac: invalid Cap'n Proto text field");
+      return -1;
+    }
     char name[32];
     const size_t n = (size_t)c.relativityMethod.len < sizeof(name) - 1
                          ? (size_t)c.relativityMethod.len
@@ -349,13 +399,18 @@ static int lower_common(CommonMethodSpec_ptr ptr, orcac_config *cfg, char *err,
       return -1;
     }
     const size_t old = strlen(cfg->keywords);
-    char *joined = malloc(old + strlen(kw) + 2);
+    const size_t kwlen = strlen(kw);
+    if (old > (size_t)-1 - kwlen - 2) {
+      set_err(err, errlen, "orcac: out of memory");
+      return -1;
+    }
+    const size_t need = old + kwlen + 2;
+    char *joined = malloc(need);
     if (!joined) {
       set_err(err, errlen, "orcac: out of memory");
       return -1;
     }
-    snprintf(joined, old + strlen(kw) + 2, "%s%s%s", kw, old ? " " : "",
-             cfg->keywords);
+    snprintf(joined, need, "%s%s%s", kw, old ? " " : "", cfg->keywords);
     free(cfg->keywords);
     cfg->keywords = joined;
   }
