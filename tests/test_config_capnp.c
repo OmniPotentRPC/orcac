@@ -204,6 +204,31 @@ static void test_spec(void) {
   orcac_session_destroy(s);
 }
 
+/* A Bool is stored as its difference from the default. These two default to
+ * true, and neither occupies the lowest bit of its byte. */
+static void test_flags_that_default_to_true(void) {
+  struct capn arena;
+  capn_init_malloc(&arena);
+  PotentialResult_ptr result = new_PotentialResult(capn_root(&arena).seg);
+  CHECK(result.p.type == CAPN_STRUCT);
+
+  struct PotentialResult view;
+  read_PotentialResult(&view, result);
+  CHECK(view.embedMdPropsSkipped == 1);
+  CHECK(view.forcesValid == 1);
+
+  for (unsigned value = 0; value <= 1; ++value) {
+    view.embedMdPropsSkipped = value;
+    view.forcesValid = !value;
+    write_PotentialResult(&view, result);
+    struct PotentialResult stored;
+    read_PotentialResult(&stored, result);
+    CHECK(stored.embedMdPropsSkipped == value);
+    CHECK(stored.forcesValid == !value);
+  }
+  capn_free(&arena);
+}
+
 int main(int argc, char **argv) {
   if (argc != 4) {
     fprintf(stderr, "usage: %s FAKE_ORCA DATA_DIR SCRATCH_DIR\n", argv[0]);
@@ -225,6 +250,7 @@ int main(int argc, char **argv) {
   test_arm_wins();
   test_overlay_refusals();
   test_spec();
+  test_flags_that_default_to_true();
 
   free(engrad);
   free(g_log);
