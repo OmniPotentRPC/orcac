@@ -171,6 +171,26 @@ int main(int argc, char **argv) {
   const double nan_pos[] = {0.0, 0.0, 0.0, NAN, 0.0, 0.0};
   check_rejected(&p, 2, nan_pos, k_h2_z, "not finite");
 
+  /* moinp stands inside quotes in the deck: a quote, a backslash or a control
+   * character would end the string or add a directive. */
+  {
+    static const char *const bad_moinp[] = {"a\"b.gbw", "a\\b.gbw", "a\nb.gbw",
+                                            "a\tb.gbw"};
+    p = test_params_defaults();
+    p.method = test_text("HF");
+    p.basis = test_text("def2-SVP");
+    size_t size = 0;
+    uint8_t *msg = test_encode_params(&p, &size);
+    for (size_t i = 0; i < sizeof(bad_moinp) / sizeof(bad_moinp[0]); ++i) {
+      char deck[1024];
+      size_t deck_len = 0;
+      CHECK(orcac_render_input(msg, size, 2, k_h2, k_h2_z, bad_moinp[i], deck,
+                               sizeof(deck), &deck_len) == -1);
+      CHECK(strstr(orcac_last_error(), "moinp must be one pathname") != NULL);
+    }
+    free(msg);
+  }
+
   /* Not a Cap'n Proto message. */
   char buf[64];
   size_t needed = 0;

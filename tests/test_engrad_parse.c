@@ -113,6 +113,41 @@ int main(int argc, char **argv) {
                   1, "non-finite energy");
   check_malformed("# Number of atoms\nzero\n", 1, "atom count");
 
+  /* strtod reads a hexadecimal float and turns an underflow into zero. ORCA
+   * writes neither. */
+  check_malformed("# Number of atoms\n1\n# The current total energy in Eh\n"
+                  "0x1p+1\n",
+                  1, "energy is not a number");
+  check_malformed("# Number of atoms\n1\n# The current total energy in Eh\n"
+                  "-1.0\n# The current gradient in Eh/bohr\n0\n0x1p+1\n0\n",
+                  1, "gradient component '0x1p+1'");
+  check_malformed("# Number of atoms\n1\n# The current total energy in Eh\n"
+                  "-1.0\n# The current gradient in Eh/bohr\n0\n1e-400\n0\n",
+                  1, "gradient component '1e-400'");
+  /* A token longer than the buffer is an error, not a shortened number. */
+  {
+    char digits[201];
+    memset(digits, '1', sizeof(digits) - 1);
+    digits[sizeof(digits) - 1] = '\0';
+    char text[512];
+    snprintf(text, sizeof(text),
+             "# Number of atoms\n1\n# The current total energy in Eh\n-1.0\n"
+             "# The current gradient in Eh/bohr\n0.%s\n0\n0\n",
+             digits);
+    check_malformed(text, 1, "gradient token is too long");
+  }
+  /* Atomic numbers stay inside the periodic table. */
+  check_malformed("# Number of atoms\n1\n# The current total energy in Eh\n"
+                  "-1.0\n# The current gradient in Eh/bohr\n0\n0\n0\n"
+                  "# The atomic numbers and current coordinates in Bohr\n"
+                  "119 0 0 0\n",
+                  1, "atomic number 119 is outside 1..118");
+  check_malformed("# Number of atoms\n1\n# The current total energy in Eh\n"
+                  "-1.0\n# The current gradient in Eh/bohr\n0\n0\n0\n"
+                  "# The atomic numbers and current coordinates in Bohr\n"
+                  "0 0 0 0\n",
+                  1, "atomic number 0 is outside 1..118");
+
   free(water);
   return test_finish_main("engrad_parse");
 }

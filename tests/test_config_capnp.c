@@ -147,6 +147,25 @@ static void test_overlay_refusals(void) {
   c = test_common_defaults();
   c.basisSet = test_text("planewave");
   expect_config_refused(&p, &c, NULL, 0, "planewave");
+  c.basisSet = test_text("PlaneWave");
+  expect_config_refused(&p, &c, NULL, 0, "planewave has no ORCA lowering");
+
+  c = test_common_defaults();
+  c.spinMultiplicity = -1;
+  expect_config_refused(&p, &c, NULL, 0,
+                        "common.spinMultiplicity must be at least 1, got -1");
+
+  /* A NUL inside a text field would cut every later use of it short. */
+  const capn_text cut = {6, "HF\0SVP", NULL};
+  p.method = cut;
+  expect_config_refused(&p, NULL, NULL, 0, "invalid Cap'n Proto text field");
+  p.method = test_text("HF");
+  c = test_common_defaults();
+  c.basisSet = cut;
+  expect_config_refused(&p, &c, NULL, 0, "invalid Cap'n Proto text field");
+  c = test_common_defaults();
+  c.relativityMethod = cut;
+  expect_config_refused(&p, &c, NULL, 0, "invalid Cap'n Proto text field");
 
   /* No method anywhere. */
   p = arm();
