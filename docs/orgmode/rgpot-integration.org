@@ -106,7 +106,8 @@ the input path, and the last 2 KiB of ORCA's stderr and output.
   charge and multiplicity are impossible for the electron count;
 - no ORCA executable resolves;
 - ORCA cannot be started, exits non-zero, is killed by a signal, or runs
-  past =timeoutS=;
+  past =timeoutS= (in a host that ignores SIGCHLD the exit status is lost
+  and the files of the run decide);
 - the output reports an unconverged SCF, even at exit status 0;
 - =.engrad= is missing, malformed, holds a non-finite number, or lists
   other atomic numbers than the input.

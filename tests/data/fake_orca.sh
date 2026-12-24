@@ -15,6 +15,8 @@
 #   ORCAC_FAKE_BAD_ENGRAD   write an .engrad that is not one
 #   ORCAC_FAKE_SLEEP        sleep this many seconds first
 #   ORCAC_FAKE_PIDFILE      write the shell pid here (timeout test)
+#   ORCAC_FAKE_HELPER       leave a sleeping helper behind, its pid goes here
+#   ORCAC_FAKE_SIGNALS      copy the signal lines of /proc/self/status here
 set -u
 
 inp=
@@ -45,6 +47,13 @@ fi
 
 if [ -n "${ORCAC_FAKE_PIDFILE:-}" ]; then
   echo $$ > "$ORCAC_FAKE_PIDFILE"
+fi
+if [ -n "${ORCAC_FAKE_HELPER:-}" ]; then
+  sleep 300 < /dev/null > /dev/null 2>&1 &
+  echo $! > "$ORCAC_FAKE_HELPER"
+fi
+if [ -n "${ORCAC_FAKE_SIGNALS:-}" ]; then
+  grep '^Sig' /proc/self/status > "$ORCAC_FAKE_SIGNALS"
 fi
 if [ -n "${ORCAC_FAKE_SLEEP:-}" ]; then
   sleep "$ORCAC_FAKE_SLEEP"

@@ -27,6 +27,7 @@ static const char *k_knobs[] = {
     "ORCAC_FAKE_NO_ENGRAD", "ORCAC_FAKE_BAD_ENGRAD",
     "ORCAC_FAKE_SLEEP",     "ORCAC_FAKE_PIDFILE",
     "ORCAC_FAKE_STDOUT",    "ORCAC_FAKE_ECHO_INPUT",
+    "ORCAC_FAKE_HELPER",    "ORCAC_FAKE_SIGNALS",
 };
 
 static void clear_knobs(void) {
@@ -66,6 +67,15 @@ static struct ORCAParams hf(void) {
 static int dir_exists(const char *path) {
   struct stat st;
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* 1 while the process whose number the file holds is in the process table. */
+static int recorded_process_exists(const char *pidfile) {
+  char *text = test_read_file(pidfile, NULL);
+  const long pid = strtol(text, NULL, 10);
+  free(text);
+  CHECK(pid > 1);
+  return pid > 1 && !(kill((pid_t)pid, 0) != 0 && errno == ESRCH);
 }
 
 static int rm_entry(const char *path, const struct stat *sb, int flag,
@@ -317,13 +327,129 @@ static void test_timeout(void) {
   const double took =
       (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
   CHECK(took < 10.0);
-  char *pidtext = test_read_file(pidfile, NULL);
-  const long pid = strtol(pidtext, NULL, 10);
-  CHECK(pid > 1);
   /* The script and its sleep are gone. */
-  CHECK(pid > 1 && kill((pid_t)pid, 0) != 0 && errno == ESRCH);
-  free(pidtext);
+  CHECK(!recorded_process_exists(pidfile));
   free(pidfile);
+  clear_knobs();
+  orcac_session_destroy(s);
+}
+
+/* A module that outlives the orca driver could write into the files of the
+ * next step. No process of the group is left when the call returns. */
+static void test_helper_left_behind(void) {
+  clear_knobs();
+  OrcaCSession *s = make_session(hf());
+  CHECK(s != NULL);
+  if (!s)
+    return;
+  char *pidfile = test_path(g_scratch, "helper.pid");
+  setenv("ORCAC_FAKE_HELPER", pidfile, 1);
+  double g[9];
+  OrcaCResult r = orcac_session_energy_gradient(s, 3, k_water, k_water_z, g);
+  CHECK(r.ok == 1);
+  CHECK(!recorded_process_exists(pidfile));
+
+  setenv("ORCAC_FAKE_FAIL", "3", 1);
+  expect_failure(s, "orca exited with status 3");
+  CHECK(!recorded_process_exists(pidfile));
+  free(pidfile);
+  clear_knobs();
+  orcac_session_destroy(s);
+}
+
+/* The kernel reaps the children of a host that ignores SIGCHLD, so the exit
+ * status is lost. The files of the run decide. */
+static void test_host_ignores_sigchld(void) {
+  clear_knobs();
+  OrcaCSession *s = make_session(hf());
+  CHECK(s != NULL);
+  if (!s)
+    return;
+  struct sigaction ignore, before;
+  memset(&ignore, 0, sizeof(ignore));
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  CHECK(sigaction(SIGCHLD, &ignore, &before) == 0);
+  double g[9];
+  OrcaCResult r = orcac_session_energy_gradient(s, 3, k_water, k_water_z, g);
+  CHECK(r.ok == 1);
+  CHECK_NEAR(r.energy_h, -76.326775405024, 1e-12);
+
+  setenv("ORCAC_FAKE_SCF_FAIL", "1", 1);
+  expect_failure(s, "ORCA SCF did not converge (exit status not observed)");
+  clear_knobs();
+  setenv("ORCAC_FAKE_NO_ENGRAD", "1", 1);
+  expect_failure(s, "finished without writing");
+  clear_knobs();
+  CHECK(sigaction(SIGCHLD, &before, NULL) == 0);
+  orcac_session_destroy(s);
+}
+
+#if defined(__linux__)
+static unsigned long long signal_line(const char *text, const char *name) {
+  const char *p = strstr(text, name);
+  CHECK(p != NULL);
+  return p ? strtoull(p + strlen(name), NULL, 16) : ~0ULL;
+}
+
+/* ORCA starts with default signals whatever the host ignores or blocks. */
+static void test_signals_of_the_host(void) {
+  clear_knobs();
+  OrcaCSession *s = make_session(hf());
+  CHECK(s != NULL);
+  if (!s)
+    return;
+  static const int touched[] = {SIGPIPE, SIGTERM};
+  struct sigaction ignore, before[2];
+  memset(&ignore, 0, sizeof(ignore));
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  sigset_t block, mask;
+  sigemptyset(&block);
+  for (int i = 0; i < 2; ++i) {
+    CHECK(sigaction(touched[i], &ignore, &before[i]) == 0);
+    sigaddset(&block, touched[i]);
+  }
+  CHECK(sigprocmask(SIG_BLOCK, &block, &mask) == 0);
+
+  char *file = test_path(g_scratch, "signals.txt");
+  setenv("ORCAC_FAKE_SIGNALS", file, 1);
+  double g[9];
+  OrcaCResult r = orcac_session_energy_gradient(s, 3, k_water, k_water_z, g);
+  CHECK(r.ok == 1);
+
+  CHECK(sigprocmask(SIG_SETMASK, &mask, NULL) == 0);
+  for (int i = 0; i < 2; ++i)
+    CHECK(sigaction(touched[i], &before[i], NULL) == 0);
+
+  char *text = test_read_file(file, NULL);
+  CHECK(signal_line(text, "SigBlk:") == 0);
+  const unsigned long long ignored = signal_line(text, "SigIgn:");
+  for (int i = 0; i < 2; ++i)
+    CHECK((ignored & (1ULL << (touched[i] - 1))) == 0);
+  free(text);
+  free(file);
+  clear_knobs();
+  orcac_session_destroy(s);
+}
+#endif
+
+/* The setters clear the message of the call before them. */
+static void test_setters_clear_the_error(void) {
+  clear_knobs();
+  OrcaCSession *s = make_session(hf());
+  CHECK(s != NULL);
+  if (!s)
+    return;
+  setenv("ORCAC_FAKE_FAIL", "3", 1);
+  expect_failure(s, "orca exited with status 3");
+  CHECK(orcac_session_reset(s) == 0);
+  CHECK(orcac_session_last_error(s)[0] == '\0');
+  CHECK(orcac_last_error()[0] == '\0');
+  expect_failure(s, "orca exited with status 3");
+  CHECK(orcac_session_set_charge_multiplicity(s, 0, 1) == 0);
+  CHECK(orcac_session_last_error(s)[0] == '\0');
+  CHECK(orcac_last_error()[0] == '\0');
   clear_knobs();
   orcac_session_destroy(s);
 }
@@ -488,6 +614,12 @@ int main(int argc, char **argv) {
   test_echoed_comment();
   test_comma_locale_session();
   test_timeout();
+  test_helper_left_behind();
+  test_host_ignores_sigchld();
+#if defined(__linux__)
+  test_signals_of_the_host();
+#endif
+  test_setters_clear_the_error();
   test_executable_resolution();
   test_keep_files_and_params();
   test_one_shot();

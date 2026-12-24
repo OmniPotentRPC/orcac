@@ -212,19 +212,32 @@ static int read_full(int fd, void *buf, size_t n, double budget) {
   return 1;
 }
 
-/* Kill any helper the leader left behind. A clean exit leaves the group
- * empty, so this is one probe. */
-static void reap_leftovers(pid_t pid, orcac_child_status *status) {
+/* Kill any helper the leader left behind and give the group time to go. A
+ * clean exit leaves the group empty, so this is one probe. A member that
+ * stays in the process table after SIGKILL is a zombie without a parent that
+ * reaps it, as in a container without an init process. It runs no code, so
+ * the outcome of the leader stands. */
+static void reap_leftovers(pid_t pid) {
   if (pid <= 1 || !group_alive(pid))
     return;
   signal_group(pid, SIGKILL);
   int reaped = 1;
   int ws = 0;
-  if (wait_group(pid, &ws, k_reap_grace_s, &reaped) != 1 &&
-      status->problem[0] == '\0') {
-    snprintf(status->problem, sizeof(status->problem),
-             "orca exited but its process group could not be reaped");
-  }
+  (void)wait_group(pid, &ws, k_reap_grace_s, &reaped);
+}
+
+/* Ignored signals and the blocked mask survive exec. ORCA starts its modules
+ * with system(), which loses their status while SIGCHLD is ignored, and an
+ * ignored or blocked SIGTERM would outlast the timeout until SIGKILL. */
+static void default_signals(void) {
+  static const int restored[] = {SIGCHLD, SIGPIPE, SIGTERM};
+  struct sigaction dfl;
+  memset(&dfl, 0, sizeof(dfl));
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  for (size_t i = 0; i < sizeof(restored) / sizeof(restored[0]); ++i)
+    (void)sigaction(restored[i], &dfl, NULL);
+  (void)sigprocmask(SIG_SETMASK, &dfl.sa_mask, NULL);
 }
 
 void orcac_run_child(const char *executable, const char *input_name,
@@ -341,6 +354,7 @@ void orcac_run_child(const char *executable, const char *input_name,
         close(fd);
     }
 #endif
+    default_signals();
     execv(executable, argv);
     err = errno;
     ssize_t n = write(3, &err, sizeof(err));
@@ -389,7 +403,7 @@ void orcac_run_child(const char *executable, const char *input_name,
     errno_text(child_errno, em, sizeof(em));
     snprintf(status->problem, sizeof(status->problem),
              "could not start %s: %s", executable, em);
-    reap_leftovers(pid, status);
+    reap_leftovers(pid);
     return;
   }
   status->started = 1;
@@ -402,19 +416,8 @@ void orcac_run_child(const char *executable, const char *input_name,
   }
   const int first = wait_leader(pid, &wait_status, budget);
   if (first == -2) {
-    int reaped = 1;
-    if (group_alive(pid)) {
-      signal_group(pid, SIGKILL);
-      (void)wait_group(pid, &wait_status, k_reap_grace_s, &reaped);
-    }
-    if (group_alive(pid)) {
-      snprintf(status->problem, sizeof(status->problem),
-               "orca's exit status was lost and its process group could not "
-               "be reaped");
-      return;
-    }
+    reap_leftovers(pid);
     status->status_unknown = 1;
-    status->started = 1;
     return;
   }
   if (first < 0) {
@@ -458,5 +461,5 @@ void orcac_run_child(const char *executable, const char *input_name,
     snprintf(status->problem, sizeof(status->problem),
              "waitpid returned an unexpected status");
   }
-  reap_leftovers(pid, status);
+  reap_leftovers(pid);
 }

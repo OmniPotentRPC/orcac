@@ -791,8 +791,12 @@ static int attempt(OrcaCSession *s, const run_paths *p, int n_atoms,
   }
   if (scf_bad) {
     char what[128];
-    snprintf(what, sizeof(what), "ORCA SCF did not converge (exit status %d)",
-             child.exit_code);
+    if (child.status_unknown)
+      snprintf(what, sizeof(what),
+               "ORCA SCF did not converge (exit status not observed)");
+    else
+      snprintf(what, sizeof(what),
+               "ORCA SCF did not converge (exit status %d)", child.exit_code);
     fail_run(s, p, what);
     return ATTEMPT_RETRYABLE;
   }
