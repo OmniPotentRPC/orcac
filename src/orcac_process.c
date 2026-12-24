@@ -54,23 +54,6 @@ static double next_pause(double pause) {
   return pause > 0.05 ? 0.05 : pause;
 }
 
-/* strerror() races when two sessions fail on different threads. */
-static void errno_text(int err, char *dst, size_t n) {
-  if (n == 0)
-    return;
-  dst[0] = '\0';
-#if defined(__GLIBC__)
-  const char *msg = strerror_r(err, dst, n);
-  if (msg != NULL && msg != dst)
-    snprintf(dst, n, "%s", msg);
-#else
-  if (strerror_r(err, dst, n) != 0 && dst[0] == '\0')
-    snprintf(dst, n, "errno %d", err);
-#endif
-  if (dst[0] == '\0')
-    snprintf(dst, n, "errno %d", err);
-}
-
 static int open_above(int fd) {
   if (fd < 0 || fd > 2)
     return fd;
@@ -252,7 +235,7 @@ void orcac_run_child(const char *executable, const char *input_name,
       open(err_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
   if (in_fd < 0 || out_fd < 0 || err_fd < 0) {
     char em[96];
-    errno_text(errno, em, sizeof(em));
+    orcac_errno_text(errno, em, sizeof(em));
     snprintf(status->problem, sizeof(status->problem),
              "could not open the standard streams of orca: %s", em);
     if (in_fd >= 0)
@@ -268,7 +251,7 @@ void orcac_run_child(const char *executable, const char *input_name,
   int report[2];
   if (pipe(report) != 0) {
     char em[96];
-    errno_text(errno, em, sizeof(em));
+    orcac_errno_text(errno, em, sizeof(em));
     snprintf(status->problem, sizeof(status->problem), "pipe failed: %s", em);
     close(in_fd);
     close(out_fd);
@@ -284,7 +267,7 @@ void orcac_run_child(const char *executable, const char *input_name,
     close(out_fd);
     close(err_fd);
     char em[96];
-    errno_text(saved, em, sizeof(em));
+    orcac_errno_text(saved, em, sizeof(em));
     snprintf(status->problem, sizeof(status->problem), "pipe failed: %s", em);
     return;
   }
@@ -297,7 +280,7 @@ void orcac_run_child(const char *executable, const char *input_name,
     close(out_fd);
     close(err_fd);
     char em[96];
-    errno_text(saved, em, sizeof(em));
+    orcac_errno_text(saved, em, sizeof(em));
     snprintf(status->problem, sizeof(status->problem),
              "could not move the exec report pipe: %s", em);
     return;
@@ -367,7 +350,7 @@ void orcac_run_child(const char *executable, const char *input_name,
   close(report_w);
   if (pid < 0) {
     char em[96];
-    errno_text(errno, em, sizeof(em));
+    orcac_errno_text(errno, em, sizeof(em));
     snprintf(status->problem, sizeof(status->problem), "fork failed: %s", em);
     close(report_r);
     return;
@@ -400,7 +383,7 @@ void orcac_run_child(const char *executable, const char *input_name,
     int ws = 0;
     (void)wait_leader(pid, &ws, -1.0);
     char em[96];
-    errno_text(child_errno, em, sizeof(em));
+    orcac_errno_text(child_errno, em, sizeof(em));
     snprintf(status->problem, sizeof(status->problem),
              "could not start %s: %s", executable, em);
     reap_leftovers(pid);

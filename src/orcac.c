@@ -36,7 +36,7 @@ static const char k_guess[] = "orcac_guess.gbw";
 static _Thread_local char g_last_error[ORCAC_ERR_CAP] = "";
 
 /* strerror() is not safe across the sessions that run in parallel threads. */
-static void errno_text(int err, char *dst, size_t n) {
+void orcac_errno_text(int err, char *dst, size_t n) {
   if (n == 0)
     return;
   dst[0] = '\0';
@@ -422,7 +422,7 @@ static char *make_run_dir(const orcac_config *cfg, char *err, size_t errlen) {
   if (absolute_path(parent, abs_parent, sizeof(abs_parent)) != 0 ||
       mkdir_p(abs_parent) != 0) {
     char em[96];
-    errno_text(errno, em, sizeof(em));
+    orcac_errno_text(errno, em, sizeof(em));
     snprintf(err, errlen, "orcac: scratch directory %s: %s", parent, em);
     return NULL;
   }
@@ -433,7 +433,7 @@ static char *make_run_dir(const orcac_config *cfg, char *err, size_t errlen) {
   }
   if (!mkdtemp(pattern)) {
     char em[96];
-    errno_text(errno, em, sizeof(em));
+    orcac_errno_text(errno, em, sizeof(em));
     snprintf(err, errlen, "orcac: could not create a directory under %s: %s",
              abs_parent, em);
     free(pattern);
@@ -719,7 +719,7 @@ static int remove_stale(OrcaCSession *s, const run_paths *p, const char *path) {
   if (remove(path) != 0 && errno != ENOENT) {
     char what[PATH_MAX + 128];
     char em[96];
-    errno_text(errno, em, sizeof(em));
+    orcac_errno_text(errno, em, sizeof(em));
     snprintf(what, sizeof(what), "could not remove stale %s: %s", path, em);
     fail_run(s, p, what);
     return -1;
@@ -774,7 +774,7 @@ static int attempt(OrcaCSession *s, const run_paths *p, int n_atoms,
   if (!out_text && errno != ENOENT) {
     const int e = errno;
     char em[96];
-    errno_text(e, em, sizeof(em));
+    orcac_errno_text(e, em, sizeof(em));
     char what[PATH_MAX + 128];
     snprintf(what, sizeof(what), "could not read %s: %s", p->out, em);
     fail_run(s, p, what);
@@ -821,7 +821,7 @@ static int attempt(OrcaCSession *s, const run_paths *p, int n_atoms,
                p->engrad);
     else {
       char em[96];
-      errno_text(e, em, sizeof(em));
+      orcac_errno_text(e, em, sizeof(em));
       snprintf(what, sizeof(what), "could not read %s: %s", p->engrad, em);
     }
     fail_run(s, p, what);

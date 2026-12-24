@@ -67,6 +67,10 @@ void orcac_run_child(const char *executable, const char *input_name,
                      const char *err_path, double timeout_s,
                      orcac_child_status *status);
 
+/* The text of an errno value, safe while sessions run in parallel threads
+ * (orcac.c). */
+void orcac_errno_text(int err, char *dst, size_t n);
+
 /* Thread-local last error (orcac.c). */
 void orcac_set_error(const char *fmt, ...)
 #if defined(__GNUC__)
